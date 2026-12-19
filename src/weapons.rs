@@ -19,7 +19,7 @@ use crate::{
     city::{ray_aabb, raycast, City},
     debris::{self, Debris, DebrisAssets},
     injury::{Impacts, Injuries, Surface},
-    net::{Inbox, NetEvent, Outbox, RemotePlayer},
+    net::{DamageInbox, Inbox, NetEvent, Outbox, RemotePlayer},
     pedestrians::{KnockCount, Pedestrian},
     streets::ground_height,
     traffic::{CarColliders, CarHits},
@@ -39,6 +39,9 @@ const BLAST_HIT: f32 = 65.0;
 /// How hard a blast throws things at its centre (m/s).
 const BLAST_PUSH: f32 = 32.0;
 const SMOKE_EVERY: f32 = 0.03;
+/// Blasts from other games' damage logs replayed per frame, so catching up on a lot of
+/// damage doesn't stall the game.
+const REPLAY_PER_FRAME: usize = 6;
 
 pub struct WeaponsPlugin;
 
@@ -53,7 +56,7 @@ impl Plugin for WeaponsPlugin {
             .add_systems(Update, debug_bazooka.before(fire))
             .add_systems(
                 Update,
-                (incoming, fly_rockets, explode, crate::city::refresh_lots)
+                (incoming, fly_rockets, explode, replay_damage, crate::city::refresh_lots)
                     .chain()
                     .after(crate::simulate)
                     .before(crate::pedestrians::collide),
@@ -212,6 +215,7 @@ fn incoming(
     fx: Res<FxAssets>,
     mut inbox: ResMut<Inbox>,
     mut blasts: ResMut<Blasts>,
+    mut shattered: ResMut<crate::world::Shattered>,
     rockets: Query<(Entity, &Rocket)>,
 ) {
     for (peer, ev) in inbox.0.drain(..) {
@@ -223,6 +227,9 @@ fn incoming(
                 }
                 blasts.0.push(at);
             }
+            // The host's wrecks and splatters (see world.rs).
+            NetEvent::Wrecked { car, fling } => shattered.0.push((crate::tow::Kind::Car, car, fling)),
+            NetEvent::Splatted { ped, vel } => shattered.0.push((crate::tow::Kind::Person, ped, vel)),
         }
     }
 }
@@ -537,7 +544,10 @@ fn debug_bazooka(
             shot(&mut commands, "rubble");
             *stage = 8;
         }
-        8 if t > 12.0 => {
+        // GRAPPLE_AUTOPILOT_LINGER=<seconds> stays open longer, to show the damage to a
+        // game that joins late (see net.rs, test "net_late").
+        8 if t > 12.0 + std::env::var("GRAPPLE_AUTOPILOT_LINGER").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0) => {
+            info!("bazooka test: damage log {} blasts, digest {:016x}", city.damage.len(), city.damage.digest());
             exit.write(AppExit::Success);
             *stage = 10;
         }
@@ -546,5 +556,36 @@ fn debug_bazooka(
             *stage = 10;
         }
         _ => {}
+    }
+}
+
+/// Applies damage other players' games have and ours doesn't (see net.rs): quietly, with
+/// no explosion, as it happened a while ago. A few a frame.
+fn replay_damage(mut city: ResMut<City>, mut inbox: ResMut<DamageInbox>, mut grapple: ResMut<Grapple>) {
+    if inbox.0.is_empty() {
+        return;
+    }
+    let mut done = 0;
+    let mut applied = false;
+    while done < REPLAY_PER_FRAME {
+        let Some((at, radius)) = inbox.0.pop() else {
+            break;
+        };
+        if city.damage.contains(at, radius) {
+            continue;
+        }
+        city.blast(at, radius);
+        applied = true;
+        done += 1;
+    }
+    if applied {
+        let hooked = match *grapple {
+            Grapple::Attached { anchor, body: None, .. } => Some(anchor),
+            Grapple::Flying { target, body: None, .. } => Some(target),
+            _ => None,
+        };
+        if hooked.is_some_and(|h| !city.solid_near(h, 0.3)) {
+            *grapple = Grapple::Idle;
+        }
     }
 }

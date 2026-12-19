@@ -44,6 +44,8 @@ mod voxels;
 mod wallrun;
 mod tow;
 mod weapons;
+mod wire;
+mod world;
 
 use city::{raycast, City};
 
@@ -121,6 +123,7 @@ fn main() {
             debris::DebrisPlugin,
             injury::InjuryPlugin,
             weapons::WeaponsPlugin,
+            world::WorldPlugin,
             pad::PadPlugin,
             sky::SkyPlugin,
         ))
@@ -147,6 +150,7 @@ fn main() {
         )
         .add_systems(Update, tow::track.after(grapple_input).after(traffic::drive_cars).before(simulate))
         .add_systems(Update, tow::apply.after(simulate).before(pedestrians::collide))
+        .add_systems(Update, tow::apply_remote.run_if(world::hosting).after(tow::apply).before(pedestrians::collide))
         .add_systems(Update, tow::debug_tow.after(grapple_input).before(tow::track))
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))

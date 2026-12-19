@@ -145,8 +145,15 @@ is an equal peer.
 - If players can't see each other (some networks block broadcasts), list the other
   computers explicitly: `GRAPPLE_PEERS=192.168.1.20,other-pc`.
 - `GRAPPLE_OFFLINE=1` turns networking off.
-- Rockets and explosions are shared, so everyone sees the same holes. Someone who joins
-  later sees the buildings undamaged, though.
+- Destruction is shared:
+  - **Buildings:** rockets and explosions are shared, so everyone sees the same holes.
+    Someone who joins later (or two games that were played separately and then find each
+    other) catch up on all the damage within a second or two.
+  - **Cars and people:** one game, the host, runs them for everyone and keeps the others
+    in step, so the same cars drive the same streets on every screen, and wrecks,
+    splatters and towed cars are the same for everyone. The game that's been running
+    longest hosts; if it quits, the next one takes over without a hitch. Joining a game
+    replaces your own cars and people with the host's.
 - Running the game inside WSL2 can't reach other computers, because WSL2 is behind its own
   NAT. Use `run-windows.sh` instead.
 

@@ -8,12 +8,23 @@
 //! People are fragile, though: a very hard hit (or slamming into a wall or the street),
 //! or being knocked down too many times, and they come apart. Someone new turns up
 //! elsewhere in the city to take their place.
+//!
+//! In multiplayer, one game hosts the pedestrians (see world.rs): only it splatters people
+//! and brings in new ones, and it streams everyone's state to the others, who keep
+//! simulating their copies between updates (`mirror_peds`). Each person picks their
+//! next corner from their own seeded generator, so every game's copy walks the same way.
+
+use std::collections::HashMap;
 
 use bevy::prelude::*;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
     debris::{self, DebrisAssets, Mayhem, MeshParts},
+    net::{NetEvent, Outbox},
+    tow::Kind,
+    wire::{Reader, Writer},
+    world::{self, Mirror, Shared, Shattered},
     injury::{Impacts, Surface},
     streets::{
         block_at, block_in_grid, corner_from_signs, corner_signs, ground_height,
@@ -50,10 +61,11 @@ impl Plugin for PedestriansPlugin {
             .add_systems(Startup, spawn_pedestrians)
             .add_systems(
                 Update,
-                (walk, collide, tumble, shatter_pedestrians, animate_legs)
+                (walk, collide, tumble, shatter_pedestrians.run_if(world::hosting), animate_legs)
                     .chain()
                     .after(crate::simulate),
-            );
+            )
+            .add_systems(Update, mirror_peds.before(walk).after(crate::simulate));
     }
 }
 
@@ -63,6 +75,12 @@ pub struct KnockCount(pub u32);
 
 #[derive(Component)]
 pub struct Pedestrian {
+    /// Shared by every game's copy of this person (see world.rs).
+    id: u16,
+    /// How many corners they've chosen so far (seeds the next choice).
+    legs: u32,
+    /// Shirt, trousers and skin: indices into PedAssets.
+    look: [u8; 3],
     pub state: PedState,
     vel: Vec3,
     block: IVec2,
@@ -112,8 +130,11 @@ impl Pedestrian {
         p
     }
 
-    /// Arrived at a corner: carry on round the block, or cross to a neighbouring one.
-    fn choose_next(&mut self, rng: &mut impl Rng) {
+    /// Arrived at a corner: carry on round the block, or cross to a neighbouring one
+    /// (the same choice in every game).
+    fn choose_next(&mut self) {
+        let rng = &mut world::decision_rng(2, self.id, self.legs);
+        self.legs += 1;
         let s = corner_signs(self.corner);
         let roll: f32 = rng.random();
         let across_x = self.block + IVec2::new(s.x, 0);
@@ -205,6 +226,7 @@ impl Pedestrian {
 
 fn spawn_pedestrians(
     mut commands: Commands,
+    mut shared: ResMut<Shared>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -240,7 +262,7 @@ fn spawn_pedestrians(
     };
 
     let centre = IVec2::splat(BLOCKS / 2);
-    for _ in 0..PED_COUNT {
+    for id in 0..PED_COUNT as u16 {
         // Crowd the middle of the city, where the player starts.
         let block = loop {
             let b = if rng.random_bool(0.75) {
@@ -252,14 +274,18 @@ fn spawn_pedestrians(
                 break b;
             }
         };
-        spawn_pedestrian(&mut commands, &assets, &mut rng, block);
+        spawn_pedestrian(&mut commands, &assets, &mut rng, block, id);
     }
+    shared.next_ped = PED_COUNT as u16;
     commands.insert_resource(assets);
 }
 
 /// Spawns someone walking somewhere on the sidewalk around `block`.
-fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl Rng, block: IVec2) {
-    let ped = Pedestrian {
+fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl Rng, block: IVec2, id: u16) {
+    let mut ped = Pedestrian {
+        id,
+        legs: 0,
+        look: [0; 3],
         state: PedState::Walking,
         vel: Vec3::ZERO,
         block,
@@ -283,16 +309,23 @@ fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl 
         p
     };
     let pos = from.lerp(ped.target(), rng.random_range(0.0..1.0));
-    let shirt = assets.shirts[rng.random_range(0..assets.shirts.len())].clone();
-    let pant = assets.pants[rng.random_range(0..assets.pants.len())].clone();
-    let skin = assets.skins[rng.random_range(0..assets.skins.len())].clone();
+    ped.look = [
+        rng.random_range(0..assets.shirts.len()) as u8,
+        rng.random_range(0..assets.pants.len()) as u8,
+        rng.random_range(0..assets.skins.len()) as u8,
+    ];
+    spawn_pedestrian_entity(commands, assets, ped, Transform::from_translation(pos));
+}
+
+/// Spawns `ped`, dressed as `ped.look` says.
+fn spawn_pedestrian_entity(commands: &mut Commands, assets: &PedAssets, ped: Pedestrian, tf: Transform) {
+    let pick = |v: &Vec<Handle<StandardMaterial>>, i: u8| v[i as usize % v.len()].clone();
+    let shirt = pick(&assets.shirts, ped.look[0]);
+    let pant = pick(&assets.pants, ped.look[1]);
+    let skin = pick(&assets.skins, ped.look[2]);
 
     commands
-        .spawn((
-            Transform::from_translation(pos),
-            Visibility::default(),
-            ped,
-        ))
+        .spawn((tf, Visibility::default(), ped))
         .with_children(|c| {
             c.spawn((
                 Mesh3d(assets.body.clone()),
@@ -323,8 +356,11 @@ fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl 
 }
 
 /// Breaks doomed pedestrians into pieces, and brings in someone new elsewhere.
+#[allow(clippy::too_many_arguments)]
 fn shatter_pedestrians(
     mut commands: Commands,
+    mut shared: ResMut<Shared>,
+    mut outbox: ResMut<Outbox>,
     peds: Query<(Entity, &Pedestrian, &Transform)>,
     player: Single<&Transform, (With<Player>, Without<Pedestrian>)>,
     assets: Res<PedAssets>,
@@ -339,9 +375,8 @@ fn shatter_pedestrians(
         let Some(vel) = ped.doomed else {
             continue;
         };
-        debris::shatter(&mut commands, &parts, &children, e, vel, 7.0, 0.18, &mut rng);
-        debris::burst(&mut commands, &debris_assets, None, tf.translation, vel * 0.8, 14, 7.0, &mut rng);
-        commands.entity(e).despawn();
+        splatter(&mut commands, &parts, &children, &debris_assets, e, tf.translation, vel, &mut rng);
+        outbox.0.push(NetEvent::Splatted { ped: ped.id, vel });
         mayhem.splattered += 1;
 
         let block = loop {
@@ -350,13 +385,185 @@ fn shatter_pedestrians(
                 break b;
             }
         };
-        spawn_pedestrian(&mut commands, &assets, &mut rng, block);
+        let id = shared.new_ped_id();
+        spawn_pedestrian(&mut commands, &assets, &mut rng, block, id);
+    }
+}
+
+/// Breaks someone into pieces (they're despawned).
+#[allow(clippy::too_many_arguments)]
+fn splatter(
+    commands: &mut Commands,
+    parts: &MeshParts,
+    children: &Query<&Children>,
+    assets: &DebrisAssets,
+    e: Entity,
+    at: Vec3,
+    vel: Vec3,
+    rng: &mut impl Rng,
+) {
+    debris::shatter(commands, parts, children, e, vel, 7.0, 0.18, rng);
+    debris::burst(commands, assets, None, at, vel * 0.8, 14, 7.0, rng);
+    commands.entity(e).despawn();
+}
+
+// ---------- the network ----------
+
+/// Writes everything about a person another game needs to carry on simulating them.
+pub(crate) fn write_ped(ped: &Pedestrian, tf: &Transform, w: &mut Writer) {
+    w.u16(ped.id);
+    w.u32(ped.legs);
+    ped.look.iter().for_each(|&b| w.u8(b));
+    w.vec3(tf.translation);
+    w.quat(tf.rotation);
+    w.vec3(ped.vel);
+    match &ped.state {
+        PedState::Walking => w.u8(0),
+        PedState::Knocked { timer, spin_axis, landed } => {
+            w.u8(1 | (*landed as u8) << 2);
+            w.f32(*timer);
+            w.vec3(*spin_axis);
+        }
+        PedState::GettingUp { t, from_rot, from_y } => {
+            w.u8(2);
+            w.f32(*t);
+            w.quat(*from_rot);
+            w.f32(*from_y);
+        }
+    }
+    w.u16(ped.block.x as u16);
+    w.u16(ped.block.y as u16);
+    w.u8(ped.corner | (ped.counter_clockwise as u8) << 2);
+    w.f32(ped.offset);
+    w.f32(ped.speed);
+    w.f32(ped.phase);
+    w.u8(ped.hits);
+}
+
+/// Reads what `write_ped` wrote: the person, and where they are.
+pub(crate) fn read_ped(bytes: &[u8]) -> Option<(Pedestrian, Transform)> {
+    let mut r = Reader(bytes);
+    let id = r.u16()?;
+    let legs = r.u32()?;
+    let look = [r.u8()?, r.u8()?, r.u8()?];
+    let pos = r.vec3()?;
+    let rot = r.quat()?;
+    let vel = r.vec3()?;
+    let tag = r.u8()?;
+    let state = match tag & 3 {
+        0 => PedState::Walking,
+        1 => PedState::Knocked { timer: r.f32()?, spin_axis: r.vec3()?.normalize_or(Vec3::Z), landed: tag & 4 != 0 },
+        2 => PedState::GettingUp { t: r.f32()?.clamp(0.0, 1.0), from_rot: r.quat()?, from_y: r.f32()? },
+        _ => return None,
+    };
+    let block = IVec2::new(r.u16()? as i16 as i32, r.u16()? as i16 as i32);
+    let corner = r.u8()?;
+    let ped = Pedestrian {
+        id,
+        legs,
+        look,
+        state,
+        vel,
+        block: block.clamp(IVec2::ZERO, IVec2::splat(BLOCKS - 1)),
+        corner: corner & 3,
+        counter_clockwise: corner & 4 != 0,
+        offset: r.f32()?,
+        speed: r.f32()?,
+        phase: r.f32()?,
+        hits: r.u8()?,
+        doomed: None,
+    };
+    Some((ped, Transform::from_translation(pos).with_rotation(rot)))
+}
+
+impl Pedestrian {
+    pub(crate) fn id(&self) -> u16 {
+        self.id
+    }
+
+    /// Flying, lying about or getting up: worth keeping others up to date on.
+    pub(crate) fn lively(&self) -> bool {
+        !matches!(self.state, PedState::Walking)
+    }
+}
+
+/// Followers: take on the host's pedestrians (see world.rs). People it's told us about
+/// are set to its state, ones we haven't got appear, ones it's splattered come apart, and
+/// ones it hasn't mentioned in a while (it doesn't have them) are dropped.
+#[allow(clippy::too_many_arguments)]
+fn mirror_peds(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut shared: ResMut<Shared>,
+    mut mirror: ResMut<Mirror>,
+    mut shattered: ResMut<Shattered>,
+    assets: Res<PedAssets>,
+    mut peds: Query<(Entity, &mut Pedestrian, &mut Transform)>,
+    (parts, children, debris_assets): (MeshParts, Query<&Children>, Res<DebrisAssets>),
+    mut mayhem: ResMut<Mayhem>,
+) {
+    if shared.host {
+        mirror.peds.clear();
+        mirror.ped_roster.clear();
+        shattered.0.retain(|s| s.0 != Kind::Person);
+        return;
+    }
+    let now = time.elapsed_secs();
+    for id in mirror.ped_roster.drain(..) {
+        shared.heard_peds.insert(id, now);
+    }
+    let mut rng = rand::rng();
+    let mut by_id: HashMap<u16, Entity> = peds.iter().map(|(e, p, _)| (p.id, e)).collect();
+
+    for (_, id, vel) in shattered.0.iter().filter(|s| s.0 == Kind::Person) {
+        if let Some(e) = by_id.remove(id) {
+            let at = peds.get(e).map(|(_, _, tf)| tf.translation).unwrap_or_default();
+            splatter(&mut commands, &parts, &children, &debris_assets, e, at, *vel, &mut rng);
+            mayhem.splattered += 1;
+        }
+        shared.heard_peds.remove(id);
+    }
+    shattered.0.retain(|s| s.0 != Kind::Person);
+
+    // The newest word on each person (several packets can arrive in one frame).
+    let mut latest: HashMap<u16, (Pedestrian, Transform)> = HashMap::new();
+    for bytes in mirror.peds.drain(..) {
+        if let Some((ped, tf)) = read_ped(&bytes) {
+            latest.insert(ped.id, (ped, tf));
+        }
+    }
+    for (id, (ped, tf)) in latest {
+        shared.heard_peds.insert(id, now);
+        shared.next_ped = shared.next_ped.max(id.wrapping_add(1));
+        match by_id.get(&id).and_then(|&e| peds.get_mut(e).ok()) {
+            Some((_, mut here, mut here_tf)) if here.look == ped.look => {
+                // Just knocked flying here, and the host hasn't caught up yet: keep ours.
+                let just_hit = matches!(here.state, PedState::Knocked { timer, landed: false, .. } if timer == 0.0)
+                    && matches!(ped.state, PedState::Walking);
+                if !just_hit {
+                    shared.record_drift(here_tf.translation.distance(tf.translation));
+                    *here = ped;
+                    *here_tf = tf;
+                }
+            }
+            other => {
+                if let Some((e, ..)) = other {
+                    commands.entity(e).despawn();
+                }
+                spawn_pedestrian_entity(&mut commands, &assets, ped, tf);
+            }
+        }
+    }
+
+    for (e, ped, _) in &peds {
+        if shared.forgotten(shared.heard_peds.get(&ped.id), now) {
+            commands.entity(e).despawn();
+        }
     }
 }
 
 fn walk(time: Res<Time>, mut peds: Query<(&mut Pedestrian, &mut Transform)>) {
     let dt = time.delta_secs().min(0.1);
-    let mut rng = rand::rng();
     for (mut ped, mut tf) in &mut peds {
         if !matches!(ped.state, PedState::Walking) {
             continue;
@@ -365,7 +572,7 @@ fn walk(time: Res<Time>, mut peds: Query<(&mut Pedestrian, &mut Transform)>) {
         let mut to = target - tf.translation;
         to.y = 0.0;
         if to.length() < 0.3 {
-            ped.choose_next(&mut rng);
+            ped.choose_next();
             target = ped.target();
             to = target - tf.translation;
             to.y = 0.0;
@@ -599,5 +806,46 @@ fn animate_legs(
             _ => 0.35 * leg.0,
         };
         tf.rotation = Quat::from_rotation_x(swing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pedestrian_record_round_trip() {
+        let states = [
+            PedState::Walking,
+            PedState::Knocked { timer: 1.5, spin_axis: Vec3::Z, landed: true },
+            PedState::GettingUp { t: 0.4, from_rot: Quat::from_rotation_x(1.0), from_y: 0.3 },
+        ];
+        for state in states {
+            let ped = Pedestrian {
+                id: 599,
+                legs: 3,
+                look: [1, 2, 3],
+                state,
+                vel: Vec3::new(1.0, -2.0, 3.0),
+                block: IVec2::new(4, 9),
+                corner: 2,
+                counter_clockwise: true,
+                offset: -0.4,
+                speed: 1.3,
+                phase: 2.0,
+                hits: 2,
+                doomed: None,
+            };
+            let tf = Transform::from_xyz(1.0, 0.95, -3.0).with_rotation(Quat::from_rotation_y(2.0));
+            let mut w = Writer::default();
+            write_ped(&ped, &tf, &mut w);
+            let (back, back_tf) = read_ped(&w.0).expect("reads back");
+            assert_eq!((back.id, back.legs, back.look, back.vel), (ped.id, ped.legs, ped.look, ped.vel));
+            assert_eq!((back.block, back.corner, back.counter_clockwise), (ped.block, ped.corner, ped.counter_clockwise));
+            assert_eq!((back.offset, back.speed, back.phase, back.hits), (ped.offset, ped.speed, ped.phase, ped.hits));
+            assert_eq!(std::mem::discriminant(&back.state), std::mem::discriminant(&ped.state));
+            assert_eq!(back_tf.translation, tf.translation);
+            assert!(read_ped(&w.0[..w.0.len() - 1]).is_none());
+        }
     }
 }

@@ -3,16 +3,24 @@
 //! Every running game is an equal peer; there is no host. Each one sends its player's
 //! state (position, velocity, pose and rope) about 30 times a second over UDP, and draws
 //! everyone it hears from as another runner. The city is built from a fixed seed, so all
-//! peers have the same buildings. Traffic and pedestrians are simulated by each game on
-//! its own and are not kept in step, though other players still bowl pedestrians over
-//! on your screen. Lost limbs and deaths are shared too; wrecked cars and splattered
-//! pedestrians are not.
+//! peers have the same buildings. Lost limbs and deaths are shared too.
+//!
+//! Traffic and pedestrians are kept in step by one game, the host (see world.rs): it
+//! sends extra "world" packets carrying the state of its cars and people, and events
+//! when it wrecks a car or splatters someone. Every packet says which world its game is
+//! in and how long it's been there, which is how games agree on the host.
 //!
 //! Rockets and explosions are shared as events. Each packet repeats the sender's events
 //! from the last couple of seconds, so a lost packet doesn't lose one; receivers apply
-//! each event once, in order. Explosions damage buildings identically in every game, so
-//! the city stays the same for everyone (except for someone who joins after the damage
-//! was done: they see it undamaged).
+//! each event once, in order. Explosions damage buildings identically in every game.
+//!
+//! Damage to buildings is also kept in step for players who weren't there when it
+//! happened (someone who joins late, or two games that were each played alone before
+//! finding each other). Every packet carries a digest of the sender's `DamageLog`
+//! (city.rs); while any peer's digest differs from ours, our packets also carry a few of
+//! our logged blasts at a time, cycling through the whole log. Receivers quietly replay
+//! any they haven't had (weapons.rs, `replay_damage`). Blasts can be applied in any order
+//! with the same result, so everyone ends up with the union of all the damage.
 //!
 //! Discovery is automatic on a LAN: each game binds the first free UDP port in
 //! PORT..PORT+PORT_SPAN (so several copies can run on one machine) and sends to the
@@ -34,6 +42,11 @@ use bevy::prelude::*;
 use crate::{
     debris::{self, DebrisAssets, MeshParts},
     injury::{Injuries, Limb},
+    pedestrians::{self, Pedestrian},
+    tow::Kind,
+    traffic::{self, Car},
+    wire::{Reader, Writer},
+    world::{Mirror, Shared, TowIn, TowOut},
     AvatarParts, Grapple, Player, PlayerBody,
 };
 
@@ -50,11 +63,30 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 3;
+const VERSION: u8 = 5;
+/// What follows the version byte: a player's state, or a batch of the host's cars and
+/// pedestrians.
+const KIND_PLAYER: u8 = 0;
+const KIND_WORLD: u8 = 1;
 /// Events are repeated in packets for this long...
 const EVENT_MEMORY: f32 = 2.0;
 /// ...up to this many.
-const MAX_EVENTS: usize = 16;
+const MAX_EVENTS: usize = 24;
+/// Logged blasts per packet while catching someone up: 30 packets a second clears a few
+/// hundred blasts' worth of damage in a few seconds.
+const DAMAGE_PER_PACKET: usize = 16;
+/// The host sends car and pedestrian state this often...
+const WORLD_HZ: f32 = 20.0;
+/// ...in up to this many packets each time, of at most this many bytes (well under the
+/// usual 1500-byte network limit, so they aren't split up on the way).
+const WORLD_PACKETS: usize = 4;
+const MAX_PACKET: usize = 1150;
+/// Cars and people flying about or loose this close to a player are sent every time.
+const LIVELY_RANGE: f32 = 200.0;
+/// How often the host lists every car and person it has (so followers know what's gone).
+const ROSTER_EVERY: f32 = 1.0;
+/// Ids per roster record.
+const ROSTER_CHUNK: usize = 400;
 
 pub struct NetPlugin;
 
@@ -62,9 +94,12 @@ impl Plugin for NetPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Outbox>()
             .init_resource::<Inbox>()
+            .init_resource::<DamageInbox>()
+            .add_systems(Update, send_world.after(send).run_if(resource_exists::<Net>))
             .add_systems(Startup, setup_net)
             .add_systems(Update, (|mut o: ResMut<Outbox>| o.0.clear()).run_if(not(resource_exists::<Net>)))
             .add_systems(Update, debug_net.before(crate::grapple_input))
+        .add_systems(Update, debug_net_late.before(crate::grapple_input))
             .add_systems(
             Update,
             (
@@ -92,6 +127,8 @@ pub struct Net {
     /// Our recent events: (number, when sent, event).
     history: VecDeque<(u32, f32, NetEvent)>,
     next_event: u32,
+    /// Where in our damage log the next packet's blasts start.
+    damage_cursor: usize,
 }
 
 /// Something that happened in one game that every game must see.
@@ -101,6 +138,10 @@ pub enum NetEvent {
     Fire { rocket: u32, from: Vec3, dir: Vec3 },
     /// Rocket number `rocket` exploded at `at`.
     Explode { rocket: u32, at: Vec3 },
+    /// The host wrecked car `car`; its pieces fly off at about `fling`.
+    Wrecked { car: u16, fling: Vec3 },
+    /// The host splattered pedestrian `ped`, who was moving at `vel`.
+    Splatted { ped: u16, vel: Vec3 },
 }
 
 /// Events from this game, waiting to be sent.
@@ -111,11 +152,55 @@ pub struct Outbox(pub Vec<NetEvent>);
 #[derive(Resource, Default)]
 pub struct Inbox(pub Vec<(u64, NetEvent)>);
 
+/// Blasts from other games' damage logs: (where, radius). Many we'll have already.
+#[derive(Resource, Default)]
+pub struct DamageInbox(pub Vec<(Vec3, f32)>);
+
 impl Net {
     /// Other players currently connected.
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
+
+    /// This game's id on the network.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Which world each other player is in, as of `now` (see world.rs).
+    pub fn peer_worlds(&self, now: f32) -> Vec<PeerWorld> {
+        self.peers
+            .iter()
+            .map(|(&id, p)| PeerWorld {
+                id,
+                world_id: p.world.0,
+                world_age: p.world.1 + (now - p.heard),
+                seniority: p.world.2 + (now - p.heard),
+            })
+            .collect()
+    }
+
+    /// Only to players we've heard from: no broadcasts (for the host's big world packets).
+    fn send_to_peers(&self, packet: &[u8]) {
+        for p in self.peers.values() {
+            let _ = self.socket.send_to(packet, p.addr);
+        }
+    }
+
+    fn send_to_all(&self, packet: &[u8]) {
+        // Sends can fail (no network, broadcast refused, ...); the game carries on regardless.
+        for addr in self.targets.iter().chain(self.peers.values().map(|p| &p.addr)) {
+            let _ = self.socket.send_to(packet, addr);
+        }
+    }
+}
+
+/// Another player's world, how long it's existed and how long they've been in it.
+pub struct PeerWorld {
+    pub id: u64,
+    pub world_id: u64,
+    pub world_age: f32,
+    pub seniority: f32,
 }
 
 struct Peer {
@@ -123,6 +208,10 @@ struct Peer {
     seq: u32,
     /// The newest of their events we've applied.
     events_seen: u32,
+    /// Their damage log's digest, as last heard.
+    damage: u64,
+    /// Their world: id, age and their seniority in it, as last heard.
+    world: (u64, f32, f32),
     heard: f32,
     entity: Entity,
 }
@@ -170,18 +259,32 @@ struct State {
     injury: u8,
     /// Recent events, numbered.
     events: Vec<(u32, NetEvent)>,
+    /// DamageLog::digest, and some of the log's blasts: (where, radius).
+    damage_digest: u64,
+    damage: Vec<(Vec3, f32)>,
+    /// Their world (see world.rs): id, age, and how long they've been in it.
+    world: (u64, f32, f32),
+    /// Their rope's pull on a car or person since the last packet (see world::TowOut).
+    tow: Option<(Kind, u16, Vec3, Vec3, Vec3)>,
 }
 
 // ---------- wire format ----------
 // MAGIC, VERSION, id u64, seq u32, pos 3xf32, vel 3xf32, rot 4xf32, hook flag u8, hook 3xf32,
 // injury u8, event count u8, then per event: number u32, kind u8 (0 fire, 1 explode),
-// rocket u32, 3xf32 (from / at), 3xf32 (dir; zero for explosions).
-// Little-endian throughout.
+// rocket u32, 3xf32 (from / at), 3xf32 (dir; zero for explosions); then damage digest u64,
+// blast count u8, and per blast 3xf32 (where) and f32 (radius); then world id u64, world
+// age f32, seniority f32, tow flag u8 (0 none, 1 car, 2 person) and if set: id u16, then
+// 3x3xf32 (where on it, velocity change, displacement).
+// Little-endian throughout. (After the version byte comes a kind byte: 0 for this, 1 for a
+// world packet: sender id u64, then records of tag u8 (0 car, 1 person, 2 car roster,
+// 3 person roster), length u16 and the record: for cars and people, as traffic::write_car
+// and pedestrians::write_ped write them; for a roster, a list of u16 ids.)
 
 fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
     let mut b = Vec::with_capacity(72);
     b.extend_from_slice(&MAGIC);
     b.push(VERSION);
+    b.push(KIND_PLAYER);
     b.extend_from_slice(&id.to_le_bytes());
     b.extend_from_slice(&seq.to_le_bytes());
     let mut floats = |v: &[f32]| v.iter().for_each(|f| b.extend_from_slice(&f.to_le_bytes()));
@@ -199,6 +302,8 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
         let (kind, rocket, a, d) = match ev {
             NetEvent::Fire { rocket, from, dir } => (0u8, rocket, from, dir),
             NetEvent::Explode { rocket, at } => (1, rocket, at, Vec3::ZERO),
+            NetEvent::Wrecked { car, fling } => (2, car as u32, fling, Vec3::ZERO),
+            NetEvent::Splatted { ped, vel } => (3, ped as u32, vel, Vec3::ZERO),
         };
         b.extend_from_slice(&n.to_le_bytes());
         b.push(kind);
@@ -207,12 +312,33 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
             b.extend_from_slice(&f.to_le_bytes());
         }
     }
-    b
+    b.extend_from_slice(&s.damage_digest.to_le_bytes());
+    b.push(s.damage.len().min(255) as u8);
+    for &(at, r) in s.damage.iter().take(255) {
+        for f in [at.x, at.y, at.z, r] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let mut w = Writer(b);
+    w.u64(s.world.0);
+    w.f32(s.world.1);
+    w.f32(s.world.2);
+    match s.tow {
+        Some((kind, id, local, dv, pull)) => {
+            w.u8(if kind == Kind::Car { 1 } else { 2 });
+            w.u16(id);
+            w.vec3(local);
+            w.vec3(dv);
+            w.vec3(pull);
+        }
+        None => w.u8(0),
+    }
+    w.0
 }
 
 fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
     let mut r = Reader(buf);
-    if r.take::<4>()? != MAGIC || r.take::<1>()?[0] != VERSION {
+    if r.take::<4>()? != MAGIC || r.u8()? != VERSION || r.u8()? != KIND_PLAYER {
         return None;
     }
     let id = u64::from_le_bytes(r.take()?);
@@ -237,10 +363,26 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
             match kind {
                 0 => NetEvent::Fire { rocket, from: a, dir: d.normalize_or(Vec3::Z) },
                 1 => NetEvent::Explode { rocket, at: a },
+                2 => NetEvent::Wrecked { car: rocket as u16, fling: a },
+                3 => NetEvent::Splatted { ped: rocket as u16, vel: a },
                 _ => return None,
             },
         ));
     }
+    let damage_digest = u64::from_le_bytes(r.take()?);
+    let mut damage = Vec::new();
+    for _ in 0..r.take::<1>()?[0] {
+        let (at, radius) = (r.vec3()?, r.f32()?);
+        if !at.is_finite() || !(0.0..50.0).contains(&radius) {
+            return None;
+        }
+        damage.push((at, radius));
+    }
+    let world = (r.u64()?, r.f32()?, r.f32()?);
+    let tow = match r.u8()? {
+        0 => None,
+        k => Some((if k == 1 { Kind::Car } else { Kind::Person }, r.u16()?, r.vec3()?, r.vec3()?, r.vec3()?)),
+    };
     let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite();
     if !finite || rot.length_squared() < 0.5 {
         return None;
@@ -252,34 +394,22 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         hook: has_hook.then_some(hook),
         injury,
         events,
+        damage_digest,
+        damage,
+        world,
+        tow,
     };
     Some((id, seq, state))
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl Reader<'_> {
-    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (head, rest) = self.0.split_first_chunk::<N>()?;
-        self.0 = rest;
-        Some(*head)
-    }
-
-    fn f32(&mut self) -> Option<f32> {
-        self.take().map(f32::from_le_bytes)
-    }
-
-    fn vec3(&mut self) -> Option<Vec3> {
-        Some(Vec3::new(self.f32()?, self.f32()?, self.f32()?))
-    }
 }
 
 // ---------- setup ----------
 
 fn setup_net(mut commands: Commands) {
-    let net_test = std::env::var("GRAPPLE_AUTOPILOT_TEST").as_deref() == Ok("net");
+    // Automated test runs stay offline so they never show up in someone's game, apart
+    // from the network tests and runs that ask (GRAPPLE_AUTOPILOT_NET=1).
+    let net_test = std::env::var("GRAPPLE_AUTOPILOT_TEST").is_ok_and(|t| t.starts_with("net"))
+        || std::env::var("GRAPPLE_AUTOPILOT_NET").is_ok();
     if std::env::var("GRAPPLE_OFFLINE").is_ok() || (std::env::var("GRAPPLE_AUTOPILOT").is_ok() && !net_test) {
-        // Automated test runs stay offline so they never show up in someone's game.
         return;
     }
     let Some(socket) = (0..PORT_SPAN).find_map(|i| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT + i)).ok())
@@ -320,6 +450,7 @@ fn setup_net(mut commands: Commands) {
         send_timer: 0.0,
         history: VecDeque::new(),
         next_event: 1,
+        damage_cursor: 0,
     });
 }
 
@@ -360,6 +491,9 @@ fn send(
     mut net: ResMut<Net>,
     mut outbox: ResMut<Outbox>,
     grapple: Res<Grapple>,
+    city: Res<crate::city::City>,
+    shared: Res<Shared>,
+    mut tow: ResMut<TowOut>,
     player: Single<(&Transform, &Player, &Injuries)>,
     body: Single<&Transform, (With<PlayerBody>, Without<Player>)>,
 ) {
@@ -387,6 +521,16 @@ fn send(
         Grapple::Flying { pos, .. } => Some(pos),
         Grapple::Attached { anchor, .. } => Some(anchor),
     };
+    // Someone's missing damage we have (or has damage we're missing: they'll send theirs).
+    let log = &city.damage;
+    let behind = net.peers.values().any(|p| p.damage != log.digest());
+    let damage: Vec<(Vec3, f32)> = if behind && log.len() > 0 {
+        let from = net.damage_cursor % log.len();
+        net.damage_cursor = from + DAMAGE_PER_PACKET;
+        log.chunk(from, DAMAGE_PER_PACKET).collect()
+    } else {
+        Vec::new()
+    };
     let packet = encode(
         net.id,
         net.seq,
@@ -397,12 +541,147 @@ fn send(
             hook,
             injury: inj.to_bits(),
             events: net.history.iter().map(|&(n, _, ev)| (n, ev)).collect(),
+            damage_digest: log.digest(),
+            damage,
+            world: (shared.world_id, shared.world_age, shared.seniority),
+            tow: tow.0.take(),
         },
     );
-    // Sends can fail (no network, broadcast refused, ...); the game carries on regardless.
-    for addr in net.targets.iter().chain(net.peers.values().map(|p| &p.addr)) {
-        let _ = net.socket.send_to(&packet, addr);
+    net.send_to_all(&packet);
+}
+
+/// The host: send the state of the cars and pedestrians (see world.rs). Whatever's
+/// flying about or loose near a player goes every time; the rest take turns.
+#[allow(clippy::too_many_arguments)]
+fn send_world(
+    time: Res<Time>,
+    net: Res<Net>,
+    shared: Res<Shared>,
+    cars: Query<(&Car, &Transform)>,
+    peds: Query<(&Pedestrian, &Transform)>,
+    player: Single<&Transform, With<Player>>,
+    remotes: Query<&Transform, With<RemotePlayer>>,
+    mut timer: Local<f32>,
+    mut cursor: Local<usize>,
+    mut roster: Local<f32>,
+) {
+    *timer -= time.delta_secs();
+    if !shared.host || net.peers.is_empty() || *timer > 0.0 {
+        return;
     }
+    // At a low frame rate, send several sends' worth at once.
+    let due = ((-*timer * WORLD_HZ).floor() as usize + 1).min(4);
+    *timer = (*timer + due as f32 / WORLD_HZ).max(0.0);
+    let cars: Vec<(&Car, &Transform)> = cars.iter().collect();
+    let peds: Vec<(&Pedestrian, &Transform)> = peds.iter().collect();
+
+    let players: Vec<Vec3> = std::iter::once(player.translation).chain(remotes.iter().map(|t| t.translation)).collect();
+    let near = |p: Vec3| players.iter().any(|q| q.distance_squared(p) < LIVELY_RANGE * LIVELY_RANGE);
+    let budget = due * WORLD_PACKETS * (MAX_PACKET - 16);
+    let mut size = 0;
+    let mut records: Vec<(u8, Vec<u8>)> = Vec::new();
+    // Everything we have, now and then.
+    *roster -= due as f32 / WORLD_HZ;
+    if *roster <= 0.0 {
+        *roster = ROSTER_EVERY;
+        let car_ids: Vec<u16> = cars.iter().map(|(c, _)| c.id()).collect();
+        let ped_ids: Vec<u16> = peds.iter().map(|(p, _)| p.id()).collect();
+        for (tag, ids) in [(2u8, car_ids), (3, ped_ids)] {
+            for chunk in ids.chunks(ROSTER_CHUNK) {
+                let mut w = Writer::default();
+                chunk.iter().for_each(|&id| w.u16(id));
+                size += w.len() + 3;
+                records.push((tag, w.0));
+            }
+        }
+    }
+    // Adds a record; false once that's as much as we'll send.
+    fn add(tag: u8, w: Writer, records: &mut Vec<(u8, Vec<u8>)>, size: &mut usize, budget: usize) -> bool {
+        *size += w.len() + 3;
+        records.push((tag, w.0));
+        *size < budget
+    }
+    for &(car, tf) in cars.iter().filter(|(c, t)| c.lively() && near(t.translation)) {
+        let mut w = Writer::default();
+        traffic::write_car(car, tf, &mut w);
+        add(0, w, &mut records, &mut size, budget);
+    }
+    for &(ped, tf) in peds.iter().filter(|(p, t)| p.lively() && near(t.translation)) {
+        let mut w = Writer::default();
+        pedestrians::write_ped(ped, tf, &mut w);
+        add(1, w, &mut records, &mut size, budget);
+    }
+    // Then everything else in turn.
+    let total = cars.len() + peds.len();
+    let mut sent = 0;
+    while sent < total && size < budget {
+        let i = *cursor % total.max(1);
+        *cursor = i + 1;
+        sent += 1;
+        let mut w = Writer::default();
+        let tag = if let Some(&(car, tf)) = cars.get(i) {
+            if car.lively() && near(tf.translation) {
+                continue;
+            }
+            traffic::write_car(car, tf, &mut w);
+            0
+        } else if let Some(&(ped, tf)) = peds.get(i - cars.len()) {
+            if ped.lively() && near(tf.translation) {
+                continue;
+            }
+            pedestrians::write_ped(ped, tf, &mut w);
+            1
+        } else {
+            continue;
+        };
+        if !add(tag, w, &mut records, &mut size, budget) {
+            break;
+        }
+    }
+
+    // Packed into packets.
+    let header = |w: &mut Writer| {
+        w.0.extend_from_slice(&MAGIC);
+        w.u8(VERSION);
+        w.u8(KIND_WORLD);
+        w.u64(net.id);
+    };
+    let mut packet = Writer::default();
+    header(&mut packet);
+    for (tag, bytes) in records {
+        if packet.len() + bytes.len() + 3 > MAX_PACKET {
+            net.send_to_peers(&packet.0);
+            packet = Writer::default();
+            header(&mut packet);
+        }
+        packet.u8(tag);
+        packet.u16(bytes.len() as u16);
+        packet.0.extend_from_slice(&bytes);
+    }
+    if packet.len() > 14 {
+        net.send_to_peers(&packet.0);
+    }
+}
+
+/// Splits a world packet into car and pedestrian records (`None` if it isn't one).
+fn decode_world(buf: &[u8]) -> Option<(u64, Vec<(u8, &[u8])>)> {
+    let mut r = Reader(buf);
+    if r.take::<4>()? != MAGIC || r.u8()? != VERSION || r.u8()? != KIND_WORLD {
+        return None;
+    }
+    let id = r.u64()?;
+    let mut records = Vec::new();
+    while !r.is_empty() {
+        let tag = r.u8()?;
+        let len = r.u16()? as usize;
+        if r.0.len() < len || tag > 3 {
+            return None;
+        }
+        let (rec, rest) = r.0.split_at(len);
+        records.push((tag, rec));
+        r.0 = rest;
+    }
+    Some((id, records))
 }
 
 fn receive(
@@ -410,6 +689,8 @@ fn receive(
     time: Res<Time>,
     mut net: ResMut<Net>,
     mut inbox: ResMut<Inbox>,
+    mut damage: ResMut<DamageInbox>,
+    (shared, mut mirror, mut tows): (Res<Shared>, ResMut<Mirror>, ResMut<TowIn>),
     parts: Res<AvatarParts>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut remotes: Query<&mut RemotePlayer>,
@@ -428,6 +709,23 @@ fn receive(
                 break;
             }
         };
+        if let Some((id, records)) = decode_world(&buf[..len]) {
+            // Only the host's word counts, and the host has no need of anyone's.
+            if id == shared.host_id && id != net.id && !shared.host {
+                for (tag, rec) in records {
+                    match tag {
+                        0 => mirror.cars.push(rec.to_vec()),
+                        1 => mirror.peds.push(rec.to_vec()),
+                        _ => {
+                            let ids = rec.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                            let list = if tag == 2 { &mut mirror.car_roster } else { &mut mirror.ped_roster };
+                            list.extend(ids);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let Some((id, seq, state)) = decode(&buf[..len]) else {
             continue;
         };
@@ -443,6 +741,12 @@ fn receive(
                 peer.seq = seq;
                 peer.addr = from;
                 peer.heard = now;
+                peer.damage = state.damage_digest;
+                peer.world = state.world;
+                damage.0.extend_from_slice(&state.damage);
+                if shared.host {
+                    tows.0.extend(state.tow);
+                }
                 if let Ok(mut r) = remotes.get_mut(peer.entity) {
                     r.apply(&state, now);
                 }
@@ -458,7 +762,11 @@ fn receive(
                 let entity = spawn_remote(&mut commands, &parts, &mut materials, id, &state, now);
                 let events_seen = state.events.iter().map(|e| e.0).max().unwrap_or(0);
                 inbox.0.extend(state.events.iter().map(|&(_, ev)| (id, ev)));
-                net.peers.insert(id, Peer { addr: from, seq, events_seen, heard: now, entity });
+                damage.0.extend_from_slice(&state.damage);
+                net.peers.insert(
+                    id,
+                    Peer { addr: from, seq, events_seen, damage: state.damage_digest, world: state.world, heard: now, entity },
+                );
             }
         }
     }
@@ -560,6 +868,71 @@ fn debug_net(
             *stage = 2;
         }
         2 if t > 7.0 => {
+            exit.write(AppExit::Success);
+            *stage = 3;
+        }
+        _ => {}
+    }
+}
+
+/// With GRAPPLE_AUTOPILOT=<dir> GRAPPLE_AUTOPILOT_TEST=net_late: join a game that has
+/// already wrecked a building (the "bazooka" test, run with GRAPPLE_AUTOPILOT_NET=1 and
+/// GRAPPLE_AUTOPILOT_LINGER), wait for its damage to arrive, log our damage log and
+/// save <dir>/shot_late.png looking at the building.
+#[allow(clippy::too_many_arguments)]
+fn debug_net_late(
+    mut commands: Commands,
+    time: Res<Time>,
+    net: Option<Res<Net>>,
+    city: Res<crate::city::City>,
+    mut rig: ResMut<crate::CamRig>,
+    mut player: Single<(&mut Player, &mut Transform)>,
+    mut last: Local<(usize, f32)>,
+    mut stage: Local<u32>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(dir) = std::env::var("GRAPPLE_AUTOPILOT") else {
+        return;
+    };
+    if std::env::var("GRAPPLE_AUTOPILOT_TEST").as_deref() != Ok("net_late") {
+        return;
+    }
+    let t = time.elapsed_secs();
+    let (ref mut p, ref mut tf) = *player;
+    match *stage {
+        0 if t > 1.0 => {
+            // Where the bazooka test stands, looking at the building it brings down.
+            let (min, max) = (Vec3::new(23.75, 0.0, -38.0), Vec3::new(38.0, 47.8, -8.0));
+            tf.translation = Vec3::new(max.x + 22.0, 1.2, max.z + 6.0);
+            p.vel = Vec3::ZERO;
+            let look = Vec3::new(max.x, 0.0, (min.z + max.z) * 0.5) - tf.translation;
+            rig.yaw = (-look.x).atan2(-look.z);
+            rig.pitch = 0.45;
+            info!("net_late test: online={} damage log {} blasts", net.is_some(), city.damage.len());
+            *stage = 1;
+        }
+        1 => {
+            p.vel = Vec3::ZERO;
+            let n = city.damage.len();
+            if n != last.0 {
+                info!("net_late test: t={t:.1} damage log {n} blasts, {} peers", net.as_ref().map_or(0, |n| n.peer_count()));
+                *last = (n, t);
+            }
+            // Done once some damage has come in and nothing new for a few seconds.
+            if (n > 0 && t - last.1 > 3.0) || t > 45.0 {
+                info!(
+                    "net_late test: damage log {n} blasts, digest {:016x}, {} boxes in the city",
+                    city.damage.digest(),
+                    city.boxes.len()
+                );
+                commands
+                    .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+                    .observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/shot_late.png")));
+                *stage = 2;
+                last.1 = t;
+            }
+        }
+        2 if t > last.1 + 1.5 => {
             exit.write(AppExit::Success);
             *stage = 3;
         }
@@ -675,6 +1048,10 @@ mod tests {
                 (7, NetEvent::Fire { rocket: 3, from: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X }),
                 (8, NetEvent::Explode { rocket: 3, at: Vec3::new(-4.0, 5.5, 6.0) }),
             ],
+            damage_digest: 0x1234_5678_9ABC_DEF0,
+            damage: vec![(Vec3::new(38.0, 7.0, -30.5), 3.5), (Vec3::new(-2.0, 50.0, 1.0), 3.5)],
+            world: (99, 12.5, 3.25),
+            tow: Some((Kind::Car, 17, Vec3::new(0.0, 0.8, 2.2), Vec3::X, Vec3::new(0.0, 0.1, 0.0))),
         };
         let bytes = encode(0xDEAD_BEEF, 42, &s);
         let (id, seq, d) = decode(&bytes).expect("decodes");
@@ -685,18 +1062,25 @@ mod tests {
         assert_eq!(d.hook, s.hook);
         assert_eq!(d.injury, s.injury);
         assert_eq!(d.events, s.events);
+        assert_eq!(d.damage_digest, s.damage_digest);
+        assert_eq!(d.damage, s.damage);
+        assert_eq!(d.world, s.world);
+        assert_eq!(d.tow, s.tow);
 
-        let none = encode(1, 1, &State { hook: None, ..s });
+        let none = encode(1, 1, &State { hook: None, tow: None, ..s });
         assert_eq!(decode(&none).unwrap().2.hook, None);
     }
 
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"hello").is_none());
-        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new() });
+        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None });
         bytes[4] = VERSION + 1;
         assert!(decode(&bytes).is_none());
-        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new() })[..30];
+        bytes[4] = VERSION;
+        bytes[5] = KIND_WORLD;
+        assert!(decode(&bytes).is_none());
+        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None })[..30];
         assert!(decode(truncated).is_none());
     }
 }
