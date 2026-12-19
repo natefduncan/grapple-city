@@ -74,6 +74,26 @@ cargo test
 | R            | Respawn                                                       |
 | F11          | Toggle fullscreen                                             |
 
+### Controller
+
+A PS4 DualShock (or Xbox and other controllers) works alongside the keyboard and mouse;
+plug it in or pair it over Bluetooth before or while the game is running. No mouse
+capture is needed.
+
+| PS4 button   | Action                                                        |
+|--------------|---------------------------------------------------------------|
+| Left stick   | Run, steer in the air, pump your swing (analog)               |
+| Right stick  | Look around                                                   |
+| R2           | Fire the grappling hook; hold to stay attached                |
+| L2           | Reel the rope in                                              |
+| Cross (X)    | Jump; wall jump; let go of the rope in the air                |
+| L1 or L3     | Sprint                                                        |
+| Triangle     | Respawn                                                       |
+| Share        | Toggle fullscreen                                             |
+
+Stick dead zone and look speed are `STICK_DEADZONE` in `src/pad.rs` and `PAD_LOOK_SPEED`
+in `src/main.rs`.
+
 ## Destruction
 
 - **You:** crash into a building, car or person too fast and a limb comes off; much too

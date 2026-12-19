@@ -12,6 +12,8 @@
 //!   (wall run)   in the air, move fast along a wall while holding a direction
 //!   R            respawn
 //!
+//! Controllers (PS4 DualShock and others) work too; see pad.rs for the layout.
+//!
 //! Destruction: crash into buildings, cars or people too fast and you lose limbs, or die
 //! (see injury.rs). Hit people hard or often enough and they come apart; ram cars and
 //! they lose parts, then break up (see debris.rs).
@@ -33,6 +35,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 mod debris;
 mod injury;
 mod net;
+mod pad;
 mod pedestrians;
 mod streets;
 mod traffic;
@@ -58,6 +61,7 @@ const MAX_SPEED: f32 = 85.0;
 const AIR_DRAG: f32 = 0.05;
 const MOUSE_SENS: f32 = 0.0025;
 const KEY_LOOK_SPEED: f32 = 2.2; // rad/s for arrow keys
+const PAD_LOOK_SPEED: f32 = 3.0; // rad/s at full right-stick tilt
 const EDGE_ZONE: f32 = 0.04; // fraction of the window at each edge that keeps turning the camera
 const EDGE_LOOK_SPEED: f32 = 2.5; // rad/s when the cursor is pinned at an edge
 /// On software renderers (e.g. WSL) the 3D scene is drawn at this height and stretched
@@ -108,6 +112,7 @@ fn main() {
             net::NetPlugin,
             debris::DebrisPlugin,
             injury::InjuryPlugin,
+            pad::PadPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -1006,7 +1011,9 @@ fn setup_hud(mut commands: Commands, target: Res<SceneTarget>) {
     commands.spawn((
         Text::new(
             "Click to capture mouse (Esc releases) | Mouse / arrows: look | LMB hold: grapple | \
-             RMB: reel in | WASD: move/pump | Shift: sprint | Space: jump | R: respawn | F11: fullscreen",
+             RMB: reel in | WASD: move/pump | Shift: sprint | Space: jump | R: respawn | F11: fullscreen\n\
+             Controller: L stick move | R stick look | R2 grapple | L2 reel | X jump | L1/L3 sprint | \
+             Triangle respawn",
         ),
         TextFont {
             font_size: FontSize::Px(14.0),
@@ -1085,6 +1092,7 @@ fn camera_look(
     time: Res<Time>,
     motion: Res<AccumulatedMouseMotion>,
     keys: Res<ButtonInput<KeyCode>>,
+    pad: Res<pad::Pad>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut look: ResMut<MouseLook>,
     mut rig: ResMut<CamRig>,
@@ -1096,6 +1104,11 @@ fn camera_look(
     let axis = |neg: KeyCode, pos: KeyCode| keys.pressed(pos) as i32 as f32 - keys.pressed(neg) as i32 as f32;
     turn.x += axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * KEY_LOOK_SPEED * dt;
     turn.y += axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * KEY_LOOK_SPEED * dt;
+
+    // Right stick, with a squared response for fine aiming near the centre.
+    let stick = pad.look * pad.look.length();
+    turn.x -= stick.x * PAD_LOOK_SPEED * dt;
+    turn.y += stick.y * PAD_LOOK_SPEED * dt;
 
     let cursor_pos = window.cursor_position();
     if look.captured {
@@ -1155,10 +1168,14 @@ fn fit_window_to_monitor(
     }
 }
 
-fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>, mut window: Single<&mut Window, With<PrimaryWindow>>) {
+fn toggle_fullscreen(
+    keys: Res<ButtonInput<KeyCode>>,
+    pad: Res<pad::Pad>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+) {
     let alt_enter = keys.just_pressed(KeyCode::Enter)
         && (keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight));
-    if keys.just_pressed(KeyCode::F11) || alt_enter {
+    if keys.just_pressed(KeyCode::F11) || alt_enter || pad.fullscreen {
         window.mode = match window.mode {
             WindowMode::Windowed => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
             _ => WindowMode::Windowed,
@@ -1224,6 +1241,7 @@ fn aim(
 fn grapple_input(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
+    pad: Res<pad::Pad>,
     look: Res<MouseLook>,
     aim: Res<Aim>,
     mut grapple: ResMut<Grapple>,
@@ -1231,12 +1249,15 @@ fn grapple_input(
 ) {
     // R (respawn) is handled in injury.rs.
     let (ref mut p, tf, inj) = *player;
-    if !look.captured || inj.is_dead() {
+    if inj.is_dead() {
         return;
     }
+    // Mouse and keyboard only count once the mouse is captured; a controller always does.
+    let mouse_ok = look.captured;
+    let fire = (mouse_ok && mouse.just_pressed(MouseButton::Left)) || pad.fire_just_pressed;
 
     // Firing the hook takes at least one arm.
-    if mouse.just_pressed(MouseButton::Left) && inj.arms() > 0 {
+    if fire && inj.arms() > 0 {
         if let Some(target) = aim.0 {
             *grapple = Grapple::Flying {
                 pos: tf.translation + Vec3::Y * 0.8,
@@ -1244,8 +1265,10 @@ fn grapple_input(
             };
         }
     }
-    let released = mouse.just_released(MouseButton::Left)
-        || (keys.just_pressed(KeyCode::Space) && !p.grounded);
+    let released = (mouse_ok
+        && (mouse.just_released(MouseButton::Left) || (keys.just_pressed(KeyCode::Space) && !p.grounded)))
+        || pad.fire_just_released
+        || (pad.jump && !p.grounded);
     if released && !matches!(*grapple, Grapple::Idle) {
         if matches!(*grapple, Grapple::Attached { .. }) {
             // A little kick when letting go keeps the momentum flowing.
@@ -1260,6 +1283,7 @@ fn simulate(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
+    pad: Res<pad::Pad>,
     city: Res<City>,
     cars: Res<traffic::CarColliders>,
     rig: Res<CamRig>,
@@ -1292,9 +1316,15 @@ fn simulate(
     if keys.pressed(KeyCode::KeyA) {
         input -= right;
     }
-    let input = debug.dir.unwrap_or(input).normalize_or_zero();
-    let reeling = mouse.pressed(MouseButton::Right);
-    let jump = keys.just_pressed(KeyCode::Space) || std::mem::take(&mut debug.jump);
+    // Keys give full-speed directions; the left stick is analog, so a light tilt walks.
+    let input = if input != Vec3::ZERO {
+        input.normalize()
+    } else {
+        (fwd * pad.move_dir.y + right * pad.move_dir.x).clamp_length_max(1.0)
+    };
+    let input = debug.dir.map_or(input, |d| d.normalize_or_zero());
+    let reeling = mouse.pressed(MouseButton::Right) || pad.reel;
+    let jump = keys.just_pressed(KeyCode::Space) || pad.jump || std::mem::take(&mut debug.jump);
 
     if jump {
         if p.grounded {
@@ -1362,7 +1392,7 @@ fn simulate(
                 *length = (*length - pull_speed * dt).max(MIN_ROPE);
             }
             _ if p.grounded => {
-                let speed = if keys.pressed(KeyCode::ShiftLeft) {
+                let speed = if keys.pressed(KeyCode::ShiftLeft) || pad.sprint {
                     SPRINT_SPEED
                 } else {
                     RUN_SPEED

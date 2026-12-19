@@ -1,0 +1,92 @@
+//! Gamepad support (PS4 DualShock, Xbox and other controllers Bevy recognises).
+//!
+//! Each frame the state of every connected controller is folded into one [`Pad`]
+//! resource, which the gameplay systems read alongside the keyboard and mouse.
+//! Button names below are the PlayStation ones; Bevy calls them by position.
+//!
+//!   Left stick    move / steer in the air / pump your swing
+//!   Right stick   look around
+//!   R2            fire the grappling hook; hold to stay attached
+//!   L2            reel the rope in
+//!   Cross         jump; wall jump; let go of the rope in the air
+//!   L1 or L3      sprint
+//!   Triangle      respawn
+//!   Share         toggle fullscreen
+
+use bevy::{input::InputSystems, prelude::*, window::PrimaryWindow};
+
+/// Sticks within this radius of centre count as centred (DualShock sticks drift).
+const STICK_DEADZONE: f32 = 0.15;
+
+pub struct PadPlugin;
+
+impl Plugin for PadPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Pad>()
+            .add_systems(PreUpdate, read_pads.after(InputSystems));
+    }
+}
+
+/// Combined input from all connected controllers for this frame.
+#[derive(Resource, Default, Debug)]
+pub struct Pad {
+    /// Left stick, x = right, y = forward, length at most 1.
+    pub move_dir: Vec2,
+    /// Right stick, x = right, y = up, length at most 1.
+    pub look: Vec2,
+    pub fire_just_pressed: bool,
+    pub fire_just_released: bool,
+    pub reel: bool,
+    pub jump: bool,
+    pub sprint: bool,
+    pub respawn: bool,
+    pub fullscreen: bool,
+}
+
+/// Radial deadzone, rescaled so movement starts smoothly at the edge of the zone.
+fn deadzone(v: Vec2) -> Vec2 {
+    let len = v.length();
+    if len <= STICK_DEADZONE {
+        return Vec2::ZERO;
+    }
+    let scaled = ((len - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0);
+    v / len * scaled
+}
+
+fn read_pads(
+    gamepads: Query<&Gamepad>,
+    window: Option<Single<&Window, With<PrimaryWindow>>>,
+    mut pad: ResMut<Pad>,
+) {
+    *pad = Pad::default();
+    // Controllers keep reporting while the game is in the background; ignore them then.
+    if !window.is_some_and(|w| w.focused) {
+        return;
+    }
+    for g in &gamepads {
+        pad.move_dir += deadzone(g.left_stick());
+        pad.look += deadzone(g.right_stick());
+        pad.fire_just_pressed |= g.just_pressed(GamepadButton::RightTrigger2);
+        pad.fire_just_released |= g.just_released(GamepadButton::RightTrigger2);
+        pad.reel |= g.pressed(GamepadButton::LeftTrigger2);
+        pad.jump |= g.just_pressed(GamepadButton::South);
+        pad.sprint |= g.pressed(GamepadButton::LeftTrigger) || g.pressed(GamepadButton::LeftThumb);
+        pad.respawn |= g.just_pressed(GamepadButton::North);
+        pad.fullscreen |= g.just_pressed(GamepadButton::Select);
+    }
+    pad.move_dir = pad.move_dir.clamp_length_max(1.0);
+    pad.look = pad.look.clamp_length_max(1.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadzone_ignores_drift_and_keeps_full_tilt() {
+        assert_eq!(deadzone(Vec2::new(0.1, 0.05)), Vec2::ZERO);
+        assert!((deadzone(Vec2::X).length() - 1.0).abs() < 1e-6);
+        let half = deadzone(Vec2::new(0.0, 0.5));
+        assert!(half.x == 0.0 && half.y > 0.0 && half.y < 0.5);
+    }
+}

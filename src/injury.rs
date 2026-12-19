@@ -217,6 +217,7 @@ fn apply_injuries(
 fn respawn(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    pad: Res<crate::pad::Pad>,
     mut grapple: ResMut<Grapple>,
     mut rig: ResMut<CamRig>,
     player: Single<(&mut Injuries, &mut Player, &mut Transform)>,
@@ -234,7 +235,7 @@ fn respawn(
         }
     }
     let due = inj.dead.is_some_and(|t| t > RESPAWN_DELAY);
-    if !(keys.just_pressed(KeyCode::KeyR) || due) {
+    if !(keys.just_pressed(KeyCode::KeyR) || pad.respawn || due) {
         return;
     }
     tf.translation = SPAWN + Vec3::Y * PLAYER_RADIUS;
