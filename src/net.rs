@@ -39,6 +39,7 @@ use std::{
 
 use bevy::prelude::*;
 
+use crate::vehicles::RideInfo;
 use crate::{
     debris::{self, DebrisAssets, MeshParts},
     injury::{Injuries, Limb},
@@ -63,7 +64,7 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 /// What follows the version byte: a player's state, or a batch of the host's cars and
 /// pedestrians.
 const KIND_PLAYER: u8 = 0;
@@ -227,6 +228,8 @@ pub struct RemotePlayer {
     hook: Option<Vec3>,
     /// Their second web (see web2.rs).
     hook2: Option<Vec3>,
+    /// The car or plane they're in (see vehicles.rs).
+    pub ride: Option<RideInfo>,
     /// Injuries::to_bits as last received, and as currently shown on the avatar.
     injury: u8,
     shown_injury: u8,
@@ -260,6 +263,7 @@ impl RemotePlayer {
         self.net_rot = s.rot;
         self.hook = s.hook;
         self.hook2 = s.hook2;
+        self.ride = s.ride;
         self.injury = s.injury;
         self.received = now;
     }
@@ -272,6 +276,7 @@ struct State {
     rot: Quat,
     hook: Option<Vec3>,
     hook2: Option<Vec3>,
+    ride: Option<RideInfo>,
     /// Injuries::to_bits.
     injury: u8,
     /// Recent events, numbered.
@@ -357,6 +362,15 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
     }
     w.u8(s.hook2.is_some() as u8);
     w.vec3(s.hook2.unwrap_or(Vec3::ZERO));
+    match s.ride {
+        Some(r) => {
+            w.u8(r.kind);
+            w.u8(r.model);
+            w.u8(r.paint);
+            w.quat(r.rot);
+        }
+        None => w.u8(0),
+    }
     w.0
 }
 
@@ -420,6 +434,13 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
     };
     let has_hook2 = r.u8()? != 0;
     let hook2 = r.vec3()?;
+    let ride = match r.u8()? {
+        0 => None,
+        kind => {
+            let (model, paint, rot) = (r.u8()?, r.u8()?, r.quat()?);
+            (rot.is_finite() && rot.length_squared() > 0.5).then(|| RideInfo { kind, model, paint, rot: rot.normalize() })
+        }
+    };
     let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite() && hook2.is_finite();
     if !finite || rot.length_squared() < 0.5 {
         return None;
@@ -430,6 +451,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         rot: rot.normalize(),
         hook: has_hook.then_some(hook),
         hook2: has_hook2.then_some(hook2),
+        ride,
         injury,
         events,
         damage_digest,
@@ -530,6 +552,7 @@ fn send(
     mut outbox: ResMut<Outbox>,
     grapple: Res<Grapple>,
     grapple2: Res<crate::web2::Grapple2>,
+    riding: Res<crate::vehicles::Riding>,
     city: Res<crate::city::City>,
     shared: Res<Shared>,
     mut tow: ResMut<TowOut>,
@@ -579,6 +602,7 @@ fn send(
             rot: body.rotation,
             hook,
             hook2: crate::web2::hook_end(&grapple2.0),
+            ride: riding.info(),
             injury: inj.to_bits(),
             events: net.history.iter().map(|&(n, _, ev)| (n, ev)).collect(),
             damage_digest: log.digest(),
@@ -873,6 +897,7 @@ fn spawn_remote(
         net_rot: s.rot,
         hook: s.hook,
         hook2: s.hook2,
+        ride: s.ride,
         injury: s.injury,
         shown_injury: 0,
         received: now,
@@ -1140,6 +1165,7 @@ mod tests {
             rot: Quat::from_rotation_y(1.2),
             hook: Some(Vec3::new(5.0, 60.0, 7.0)),
             hook2: Some(Vec3::new(-5.0, 40.0, 2.0)),
+            ride: Some(RideInfo { kind: 1, model: 3, paint: 2, rot: Quat::from_rotation_y(0.5) }),
             injury: 0b1_0101,
             events: vec![
                 (7, NetEvent::Fire { rocket: 3, from: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X }),
@@ -1171,13 +1197,13 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"hello").is_none());
-        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None });
+        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None });
         bytes[4] = VERSION + 1;
         assert!(decode(&bytes).is_none());
         bytes[4] = VERSION;
         bytes[5] = KIND_WORLD;
         assert!(decode(&bytes).is_none());
-        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None })[..30];
+        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None })[..30];
         assert!(decode(truncated).is_none());
     }
 }

@@ -152,6 +152,9 @@ pub const TAG_COP: u8 = 6;
 pub const GONE_BIRD: u8 = 1;
 pub const GONE_PLANE: u8 = 2;
 pub const GONE_COP: u8 = 3;
+/// Someone stole a car (id) or a parked plane (spot) (see vehicles.rs).
+pub const GONE_CAR: u8 = 4;
+pub const GONE_PARKED: u8 = 5;
 
 /// The host's records of birds, planes and police, waiting to go out: (tag, bytes).
 /// Each module decides how often to send its own.

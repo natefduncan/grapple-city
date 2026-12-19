@@ -145,7 +145,7 @@ pub struct CarHits(pub Vec<(Entity, f32, Vec3)>);
 
 /// Countdowns to replacing wrecked cars.
 #[derive(Resource, Default)]
-pub(crate) struct CarRespawns(Vec<f32>);
+pub(crate) struct CarRespawns(pub Vec<f32>);
 
 /// (model file, how common it is, half its size: width, height, length)
 const MODELS: [(&str, f32, Vec3); 6] = [
@@ -200,7 +200,7 @@ struct CarModel {
 }
 
 #[derive(Resource)]
-struct CarAssets {
+pub(crate) struct CarAssets {
     files: Vec<Handle<Gltf>>,
     /// Empty until every file has loaded.
     models: Vec<CarModel>,
@@ -1147,4 +1147,43 @@ mod tests {
             assert_eq!((a.node, a.dir, a.path.clone()), (b.node, b.dir, b.path.clone()));
         }
     }
+}
+
+// ---------- stealing (see vehicles.rs) ----------
+
+/// What a stolen car needs to keep: (id, model, paint, half size). Also sends a
+/// replacement into traffic (if we're the host: otherwise the host does when it hears).
+pub(crate) fn take_car(car: &Car, respawns: &mut CarRespawns, host: bool) -> (u16, u8, u8, Vec3) {
+    if host && !car.loose.as_ref().is_some_and(|l| l.replaced) {
+        respawns.0.push(RESPAWN_DELAY);
+    }
+    (car.id, car.model, car.paint, car.half)
+}
+
+/// The host: someone else took car `id`.
+pub(crate) fn car_taken(commands: &mut Commands, cars: &Query<(Entity, &Car)>, respawns: &mut CarRespawns, host: bool, id: u16) {
+    if let Some((e, car)) = cars.iter().find(|(_, c)| c.id == id) {
+        take_car(car, respawns, host);
+        commands.entity(e).despawn();
+    }
+}
+
+/// Dresses `parent` as a car of this model and paint (for other players' stolen cars).
+pub(crate) fn car_visual(commands: &mut Commands, assets: &CarAssets, parent: Entity, model: u8, paint: u8) -> bool {
+    if assets.models.is_empty() {
+        return false;
+    }
+    let model = model as usize % MODELS.len();
+    let paint = if model == TAXI { assets.taxi_paint.clone() } else { assets.paints[paint as usize % assets.paints.len()].clone() };
+    commands.entity(parent).with_children(|c| {
+        for (kind, mesh, at) in &assets.models[model].parts {
+            c.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(assets.material(*kind, &paint)), *at));
+        }
+    });
+    true
+}
+
+/// The sound and shards of a stolen car being wrecked (it's despawned).
+pub(crate) fn wreck_stolen(commands: &mut Commands, parts: &MeshParts, children: &Query<&Children>, assets: &DebrisAssets, e: Entity, fling: Vec3) {
+    wreck(commands, parts, children, assets, e, fling, &mut rand::rng());
 }

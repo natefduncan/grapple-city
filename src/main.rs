@@ -8,6 +8,7 @@
 //!   Left mouse   fire the grappling hook at the crosshair; hold to stay attached, release to let go
 //!   Right mouse  reel the rope in while attached
 //!   V / mouse back button  second web, the same as the first; hold to keep it (see web2.rs)
+//!   G            get into (steal) a car or plane, or get out (see vehicles.rs)
 //!   W A S D      run on the ground, steer in the air, pump your swing while attached
 //!   Shift        sprint on the ground
 //!   Space        jump; on a wall, wall jump
@@ -61,6 +62,7 @@ mod foliage;
 mod particles;
 mod birds;
 mod planes;
+mod vehicles;
 mod tow;
 mod weapons;
 mod wire;
@@ -167,6 +169,7 @@ fn main() {
             particles::ParticlesPlugin,
             birds::BirdsPlugin,
             planes::PlanesPlugin,
+            vehicles::VehiclesPlugin,
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,
@@ -208,6 +211,7 @@ fn main() {
         .add_systems(Update, tow::apply_remote.run_if(world::hosting).after(tow::apply).before(pedestrians::collide))
         .add_systems(Update, tow::debug_tow.after(grapple_input).before(tow::track))
         .add_systems(Update, planes::debug_planes.after(grapple_input).before(tow::track))
+        .add_systems(Update, vehicles::debug_steal.before(grapple_input))
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
         .add_systems(Update, debug_wall.before(simulate).after(grapple_input))
@@ -609,7 +613,7 @@ struct Player {
 }
 
 #[derive(Component)]
-struct PlayerBody;
+pub struct PlayerBody;
 
 #[derive(Component)]
 struct Rope;
@@ -636,9 +640,9 @@ struct SpeedText;
 struct HelpText;
 
 const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | M: mute | F11: fullscreen\n\
+     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | G: steal car/plane | R: respawn | M: mute | F11: fullscreen\n\
      Controller: L stick move | R stick look | R2 grapple | L2 second web | Circle reel | X jump | L1/L3 sprint | \
-     R1 bazooka | Triangle respawn | Options menu\n\
+     R1 bazooka | Square steal car/plane | Triangle respawn | Options menu\n\
      Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";
 const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
 
@@ -1312,6 +1316,7 @@ fn simulate(
     mut impacts: ResMut<injury::Impacts>,
     mut car_hits: ResMut<traffic::CarHits>,
     player: Single<(&mut Player, &mut Transform, &injury::Injuries)>,
+    riding: Res<vehicles::Riding>,
 ) {
     let (mut p_ref, mut tf, inj) = player.into_inner();
     if inj.is_dead() {
@@ -1319,6 +1324,26 @@ fn simulate(
     }
     let p: &mut Player = &mut p_ref;
     let dt_total = time.delta_secs().min(0.1);
+
+    // In a vehicle: only the ropes. vehicles.rs moves us with it, and passes on what
+    // the ropes did.
+    if riding.0.is_some() {
+        let reeling = mouse.pressed(MouseButton::Right) || pad.reel;
+        let steps = (dt_total / SUBSTEP).ceil().max(1.0) as usize;
+        let dt = dt_total / steps as f32;
+        for _ in 0..steps {
+            let mut pos = tf.translation;
+            for g in [&mut *grapple, &mut grapple2.0] {
+                hook_flight(g, pos, p, dt);
+                let pull = rope_forces(g, pos, Vec3::ZERO, reeling, p, dt);
+                pos += p.vel * dt;
+                rope_constraint(g, &mut pos, p, pull);
+                pos -= p.vel * dt;
+            }
+            tf.translation = pos;
+        }
+        return;
+    }
 
     // Camera-relative input direction on the ground plane.
     let fwd = Vec3::new(-rig.yaw.sin(), 0.0, -rig.yaw.cos());
@@ -1565,13 +1590,20 @@ fn update_camera(
     shake: Res<weapons::Shake>,
     juice: Res<juice::Juice>,
     settings: Res<settings::Settings>,
+    riding: Res<vehicles::Riding>,
 ) {
     let (ptf, p) = *player;
     let (mut ctf, mut proj) = camera.into_inner();
     let dt = time.delta_secs();
 
     let speed = p.vel.length();
-    let want_dist = 7.0 + (speed / MAX_SPEED) * 6.0;
+    let want_dist = 7.0
+        + (speed / MAX_SPEED).min(1.0) * 6.0
+        + match riding.info().map(|r| r.kind) {
+            Some(vehicles::RIDE_CAR) => 4.0,
+            Some(_) => 16.0,
+            None => 0.0,
+        };
     rig.distance += (want_dist - rig.distance) * (3.0 * dt).min(1.0);
 
     // Tilt the camera away from the wall while wall running.

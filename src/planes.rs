@@ -39,7 +39,7 @@ const TURN_RATE: f32 = 0.35;
 /// How quickly a plane gets back on course after being pulled about (1/s).
 const RECOVER: f32 = 0.5;
 /// Relative to the player's (a car is 8).
-const MASS: f32 = 60.0;
+pub(crate) const MASS: f32 = 60.0;
 /// A hit this hard (m/s, as cars count it) brings a plane down: a rocket does.
 const DESTROY_IMPACT: f32 = 30.0;
 /// A new plane comes in this long after one is lost.
@@ -50,7 +50,7 @@ pub const CRASH_BLAST: u32 = u32::MAX;
 const EDGE: f32 = BLOCKS as f32 * BLOCK_SIZE * 0.5;
 
 /// The plane's boxes, for collisions: (centre offset, half size). Nose is -Z.
-const BOXES: [(Vec3, Vec3); 2] = [
+pub(crate) const BOXES: [(Vec3, Vec3); 2] = [
     (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.1, 7.2)),
     (Vec3::new(0.0, -0.2, -0.5), Vec3::new(8.0, 0.3, 1.3)),
 ];
@@ -74,7 +74,7 @@ pub struct Plane {
 }
 
 #[derive(Resource)]
-struct PlaneAssets {
+pub(crate) struct PlaneAssets {
     cube: Handle<Mesh>,
     body: Handle<StandardMaterial>,
     trim: [Handle<StandardMaterial>; 3],
@@ -131,11 +131,7 @@ fn spawn_plane(commands: &mut Commands, assets: &PlaneAssets, id: u16, at: Vec3,
     let mut g = Grabbable::new(MASS, 6.5);
     g.vel = dir * SPEED;
     g.net = Some(id);
-    let trim = assets.trim[id as usize % 3].clone();
-    let part = |b: &mut ChildSpawnerCommands, mat: &Handle<StandardMaterial>, at: Vec3, size: Vec3| {
-        b.spawn((Mesh3d(assets.cube.clone()), MeshMaterial3d(mat.clone()), Transform::from_translation(at).with_scale(size)));
-    };
-    commands
+    let e = commands
         .spawn((
             Plane { id, heading, goal: Vec2::ZERO, target: None },
             g,
@@ -143,6 +139,19 @@ fn spawn_plane(commands: &mut Commands, assets: &PlaneAssets, id: u16, at: Vec3,
             Transform::from_translation(at).looking_to(dir, Vec3::Y),
             Visibility::default(),
         ))
+        .id();
+    plane_visual(commands, assets, e, id as u8);
+    e
+}
+
+/// Dresses `parent` as a plane (facing -Z); `paint` picks the colour of its trim.
+pub(crate) fn plane_visual(commands: &mut Commands, assets: &PlaneAssets, parent: Entity, paint: u8) {
+    let trim = assets.trim[paint as usize % 3].clone();
+    let part = |b: &mut ChildSpawnerCommands, mat: &Handle<StandardMaterial>, at: Vec3, size: Vec3| {
+        b.spawn((Mesh3d(assets.cube.clone()), MeshMaterial3d(mat.clone()), Transform::from_translation(at).with_scale(size)));
+    };
+    commands
+        .entity(parent)
         .with_children(|b| {
             // The body first: debris takes the first part's colour for sparks.
             part(b, &assets.body, Vec3::ZERO, Vec3::new(1.8, 2.0, 12.0));
@@ -159,8 +168,7 @@ fn spawn_plane(commands: &mut Commands, assets: &PlaneAssets, id: u16, at: Vec3,
                 let light = if side < 0.0 { &assets.red } else { &assets.green };
                 part(b, light, Vec3::new(8.05 * side, -0.2, -0.5), Vec3::splat(0.3));
             }
-        })
-        .id()
+        });
 }
 
 /// A point to make for, somewhere over the city.
@@ -203,7 +211,7 @@ fn spawn_due(
 }
 
 /// Is any part of the plane inside a building or under the ground?
-fn crashed(city: &City, tf: &Transform) -> bool {
+pub(crate) fn crashed(city: &City, tf: &Transform) -> bool {
     PROBES.iter().any(|&p| {
         let p = tf.transform_point(p);
         p.y < ground_height(p) || city.boxes_near(p).any(|&(min, max)| p.cmpge(min).all() && p.cmple(max).all())

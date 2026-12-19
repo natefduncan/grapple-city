@@ -265,6 +265,7 @@ fn fly_rockets(
     mut rockets: Query<(Entity, &mut Rocket, &mut Transform)>,
     peds: Query<&Transform, (With<Pedestrian>, Without<Rocket>)>,
     remotes: Query<&Transform, (With<RemotePlayer>, Without<Rocket>, Without<Pedestrian>)>,
+    riding: Res<crate::vehicles::Riding>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let mut rng = rand::rng();
@@ -283,6 +284,10 @@ fn fly_rockets(
             consider(((from.y - floor) / -dir.y).clamp(0.0, len));
         }
         for car in &cars.0 {
+            // (Not the vehicle we fired from.)
+            if r.owner.is_none() && riding.entity() == Some(car.entity) {
+                continue;
+            }
             let inv = car.rot.inverse();
             if let Some(t) = ray_aabb(inv * (from - car.center), inv * dir, -car.half, car.half) {
                 if t <= len {
