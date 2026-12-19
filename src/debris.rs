@@ -32,6 +32,7 @@ pub struct Mayhem {
     pub splattered: u32,
     pub wrecked: u32,
     pub deaths: u32,
+    pub birds: u32,
 }
 
 #[derive(Component)]

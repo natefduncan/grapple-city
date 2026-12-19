@@ -59,6 +59,7 @@ mod juice;
 mod minimap;
 mod foliage;
 mod particles;
+mod birds;
 mod tow;
 mod weapons;
 mod wire;
@@ -163,6 +164,7 @@ fn main() {
             minimap::MinimapPlugin,
             foliage::FoliagePlugin,
             particles::ParticlesPlugin,
+            birds::BirdsPlugin,
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,
@@ -1738,13 +1740,14 @@ fn update_hud(
         String::new()
     } else {
         format!(
-        "{:>3.0} m/s  |  {}  |  tricks: {}  |  knocked down: {}  |  splattered: {}  |  cars wrecked: {}  |  deaths: {}  |  {}  |  {:.0} fps",
+        "{:>3.0} m/s  |  {}  |  tricks: {}  |  knocked down: {}  |  splattered: {}  |  cars wrecked: {}  |  birds: {}  |  deaths: {}  |  {}  |  {:.0} fps",
         player.vel.length(),
         state,
         tricks.count,
         knocked.0,
         mayhem.splattered,
         mayhem.wrecked,
+        mayhem.birds,
         mayhem.deaths,
         online,
         fps

@@ -47,6 +47,8 @@ impl Plugin for WorldPlugin {
             .init_resource::<Shattered>()
             .init_resource::<TowOut>()
             .init_resource::<TowIn>()
+            .init_resource::<Extras>()
+            .init_resource::<GoneIn>()
             .add_systems(PreUpdate, elect)
             .add_systems(Update, debug_shared.before(crate::simulate));
     }
@@ -137,7 +139,28 @@ pub struct Mirror {
     /// Ids of cars and people the host says it still has.
     pub car_roster: Vec<u16>,
     pub ped_roster: Vec<u16>,
+    /// Records for everything else the host shares (birds, planes, police): (tag, bytes).
+    pub extra: Vec<(u8, Vec<u8>)>,
 }
+
+/// Tags of the extra world records (see `Extras`).
+pub const TAG_BIRD: u8 = 4;
+pub const TAG_PLANE: u8 = 5;
+pub const TAG_COP: u8 = 6;
+
+/// What a `Gone` is about.
+pub const GONE_BIRD: u8 = 1;
+pub const GONE_PLANE: u8 = 2;
+pub const GONE_COP: u8 = 3;
+
+/// The host's records of birds, planes and police, waiting to go out: (tag, bytes).
+/// Each module decides how often to send its own.
+#[derive(Resource, Default)]
+pub struct Extras(pub Vec<(u8, Vec<u8>)>);
+
+/// Birds, planes and police the host destroyed: (what, id, velocity).
+#[derive(Resource, Default)]
+pub struct GoneIn(pub Vec<(u8, u16, Vec3)>);
 
 /// Cars the host wrecked and people it splattered: (what, id, how fast the pieces fly).
 #[derive(Resource, Default)]

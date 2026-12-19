@@ -225,6 +225,7 @@ fn incoming(
     mut inbox: ResMut<Inbox>,
     mut blasts: ResMut<Blasts>,
     mut shattered: ResMut<crate::world::Shattered>,
+    mut gone: ResMut<crate::world::GoneIn>,
     rockets: Query<(Entity, &Rocket)>,
 ) {
     for (peer, ev) in inbox.0.drain(..) {
@@ -242,6 +243,7 @@ fn incoming(
             // The host's wrecks and splatters (see world.rs).
             NetEvent::Wrecked { car, fling } => shattered.0.push((crate::tow::Kind::Car, car, fling)),
             NetEvent::Splatted { ped, vel } => shattered.0.push((crate::tow::Kind::Person, ped, vel)),
+            NetEvent::Gone { what, id, vel } => gone.0.push((what, id, vel)),
         }
     }
 }

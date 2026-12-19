@@ -142,6 +142,8 @@ pub enum NetEvent {
     Wrecked { car: u16, fling: Vec3 },
     /// The host splattered pedestrian `ped`, who was moving at `vel`.
     Splatted { ped: u16, vel: Vec3 },
+    /// The host destroyed shared thing `id` of kind `what` (see world::Gone), moving at `vel`.
+    Gone { what: u8, id: u16, vel: Vec3 },
 }
 
 /// Events from this game, waiting to be sent.
@@ -319,6 +321,7 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
             NetEvent::Explode { rocket, at } => (1, rocket, at, Vec3::ZERO),
             NetEvent::Wrecked { car, fling } => (2, car as u32, fling, Vec3::ZERO),
             NetEvent::Splatted { ped, vel } => (3, ped as u32, vel, Vec3::ZERO),
+            NetEvent::Gone { what, id, vel } => (4, (what as u32) << 16 | id as u32, vel, Vec3::ZERO),
         };
         b.extend_from_slice(&n.to_le_bytes());
         b.push(kind);
@@ -382,6 +385,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
                 1 => NetEvent::Explode { rocket, at: a },
                 2 => NetEvent::Wrecked { car: rocket as u16, fling: a },
                 3 => NetEvent::Splatted { ped: rocket as u16, vel: a },
+                4 => NetEvent::Gone { what: (rocket >> 16) as u8, id: rocket as u16, vel: a },
                 _ => return None,
             },
         ));
@@ -586,7 +590,13 @@ fn send_world(
     mut timer: Local<f32>,
     mut cursor: Local<usize>,
     mut roster: Local<f32>,
+    mut extras: ResMut<crate::world::Extras>,
 ) {
+    if !shared.host || net.peers.is_empty() {
+        extras.0.clear();
+    } else if !extras.0.is_empty() {
+        send_records(&net, extras.0.drain(..).collect());
+    }
     *timer -= time.delta_secs();
     if !shared.host || net.peers.is_empty() || *timer > 0.0 {
         return;
@@ -661,6 +671,11 @@ fn send_world(
         }
     }
 
+    send_records(&net, records);
+}
+
+/// Packs world records into packets and sends them to everyone we've heard from.
+fn send_records(net: &Net, records: Vec<(u8, Vec<u8>)>) {
     // Packed into packets.
     let header = |w: &mut Writer| {
         w.0.extend_from_slice(&MAGIC);
@@ -696,7 +711,7 @@ fn decode_world(buf: &[u8]) -> Option<(u64, Vec<(u8, &[u8])>)> {
     while !r.is_empty() {
         let tag = r.u8()?;
         let len = r.u16()? as usize;
-        if r.0.len() < len || tag > 3 {
+        if r.0.len() < len {
             return None;
         }
         let (rec, rest) = r.0.split_at(len);
@@ -737,6 +752,7 @@ fn receive(
                     match tag {
                         0 => mirror.cars.push(rec.to_vec()),
                         1 => mirror.peds.push(rec.to_vec()),
+                        4.. => mirror.extra.push((tag, rec.to_vec())),
                         _ => {
                             let ids = rec.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
                             let list = if tag == 2 { &mut mirror.car_roster } else { &mut mirror.ped_roster };
