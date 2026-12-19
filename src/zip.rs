@@ -91,6 +91,7 @@ impl Plugin for ZipPlugin {
 
 #[allow(clippy::too_many_arguments)]
 fn zip_input(
+    mut commands: Commands,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -109,6 +110,7 @@ fn zip_input(
     if zip.active() {
         let jump = (look.captured && keys.just_pressed(KeyCode::Space)) || pad.jump;
         if jump {
+            crate::sound::play(&mut commands, crate::sound::Sfx::RopeRelease, None, 0.35);
             zip.finish(&mut p.vel);
         }
         return;
@@ -124,6 +126,7 @@ fn zip_input(
     }
     if let Some(target) = aim.0 {
         if zip.start(tf.translation, target) {
+            crate::sound::play(&mut commands, crate::sound::Sfx::GrappleFire, None, 0.5);
             p.grounded = false;
         }
     }
@@ -131,6 +134,7 @@ fn zip_input(
 
 /// Pulls Pip along the strand (simulate then moves Pip and handles collisions).
 fn drive_zip(
+    mut commands: Commands,
     time: Res<Time>,
     mut zip: ResMut<WebZip>,
     mut grapple: ResMut<Grapple>,
@@ -147,6 +151,7 @@ fn drive_zip(
     // Stuck behind something: it didn't get any closer last frame.
     let stalled = zip.time > 0.15 && dist > zip.last_dist - zip.speed * dt * 0.2;
     if dist <= zip.speed * dt * 1.5 || zip.time > ZIP_MAX_TIME || stalled {
+        crate::sound::play(&mut commands, crate::sound::Sfx::RopeRelease, None, 0.35);
         zip.finish(&mut p.vel);
         return;
     }

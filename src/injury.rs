@@ -70,6 +70,11 @@ pub struct Impacts {
 }
 
 impl Impacts {
+    /// This frame's worst impact so far (equivalent side-on m/s), and whether it was a landing.
+    pub fn worst(&self) -> (f32, bool) {
+        (self.worst, self.landing)
+    }
+
     /// `speed` is how fast we were moving into the thing we hit.
     pub fn record(&mut self, speed: f32, surface: Surface) {
         let tolerance = match surface {
@@ -152,7 +157,7 @@ impl Injuries {
     }
 }
 
-fn apply_injuries(
+pub(crate) fn apply_injuries(
     mut commands: Commands,
     time: Res<Time>,
     mut impacts: ResMut<Impacts>,

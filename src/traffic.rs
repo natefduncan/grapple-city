@@ -18,6 +18,11 @@
 //! car) plus a taxi, in assets/cars/. Each part is its own glTF node, named <Car>_<Part>:
 //! the Body gets the car's paint, Glass and Wheels can be knocked off, and the rest (trim,
 //! lights) stays on until the car breaks up.
+//!
+//! In multiplayer, one game hosts the traffic (see world.rs): only it damages, wrecks and
+//! replaces cars, and it streams every car's state to the others, who keep driving their
+//! copies between updates (`mirror_cars`). Each car picks its turns from its own seeded
+//! generator, so every game's copy makes the same choices.
 
 use bevy::{
     gltf::{Gltf, GltfMesh, GltfNode},
@@ -25,12 +30,19 @@ use bevy::{
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
+use std::collections::HashMap;
+
 use crate::{
     city::City,
     debris::{self, DebrisAssets, Mayhem, MeshParts},
+    net::{NetEvent, Outbox, RemotePlayer},
     pedestrians::{PedState, Pedestrian},
+    sound::{self, Sfx},
     streets::{ground_height, intersection, node_in_grid, push_sphere_out_of_aabb},
-    Player, BLOCKS, GRAVITY,
+    tow::Kind,
+    wire::{Reader, Writer},
+    world::{self, hosting, Mirror, Shared, Shattered},
+    Player, BLOCKS, GRAVITY, PLAYER_RADIUS,
 };
 
 const CAR_COUNT: usize = 120;
@@ -66,13 +78,31 @@ impl Plugin for TrafficPlugin {
             .init_resource::<CarHits>()
             .init_resource::<CarRespawns>()
             .add_systems(Startup, load_cars)
-            .add_systems(Update, (prepare_models, respawn_cars, drive_cars).chain().before(crate::simulate))
+            .add_systems(
+                Update,
+                (prepare_models, respawn_cars.run_if(hosting), mirror_cars, drive_cars, remote_rams.run_if(hosting))
+                    .chain()
+                    .before(crate::simulate),
+            )
             .add_systems(Update, damage_cars.after(crate::simulate));
     }
 }
 
+/// Every knock-off-able part present (see `CarPart`).
+const ALL_PARTS: u8 = u8::MAX;
+
 #[derive(Component)]
 pub struct Car {
+    /// Shared by every game's copy of this car (see world.rs).
+    id: u16,
+    /// How many paths it's chosen so far (seeds the next choice).
+    legs: u32,
+    /// Index into MODELS.
+    model: u8,
+    /// Index into CarAssets::paints (taxis are always taxi yellow).
+    paint: u8,
+    /// Which `CarPart`s it still has, as bits.
+    parts: u8,
     path: Vec<Vec3>,
     seg: usize,
     /// Distance travelled along the current segment.
@@ -104,9 +134,10 @@ struct Loose {
     replaced: bool,
 }
 
-/// A piece that can be knocked off a car (wheels and cabin; the body goes last).
+/// A piece that can be knocked off a car (glass, wheels, a sign; the body goes last): its
+/// bit in `Car::parts`.
 #[derive(Component)]
-struct CarPart;
+struct CarPart(u8);
 
 /// Hits on cars this frame: (car, impact speed, the hitter's velocity).
 #[derive(Resource, Default)]
@@ -254,8 +285,10 @@ fn lane_point(node: IVec2, d: u8, leaving: bool) -> Vec3 {
 
 impl Car {
     /// Builds the path through intersection `self.node` (arriving in `self.dir`) and on
-    /// down the next street, choosing a random direction.
-    fn next_path(&mut self, rng: &mut impl Rng) {
+    /// down the next street, choosing a random direction (the same one in every game).
+    fn next_path(&mut self) {
+        let rng = &mut world::decision_rng(1, self.id, self.legs);
+        self.legs += 1;
         let d_in = self.dir;
         let options: Vec<(u8, f32)> = [(d_in, 0.5), ((d_in + 1) % 4, 0.25), ((d_in + 3) % 4, 0.25)]
             .into_iter()
@@ -392,6 +425,7 @@ fn prepare_models(
     gltfs: Res<Assets<Gltf>>,
     nodes: Res<Assets<GltfNode>>,
     meshes: Res<Assets<GltfMesh>>,
+    mut shared: ResMut<Shared>,
 ) {
     if !assets.models.is_empty() {
         return;
@@ -420,7 +454,7 @@ fn prepare_models(
 
     let mut rng = StdRng::seed_from_u64(42);
     let centre = IVec2::splat(BLOCKS / 2);
-    for _ in 0..CAR_COUNT {
+    for id in 0..CAR_COUNT as u16 {
         // Most cars start near the middle of the city, where the player is.
         let node = loop {
             let n = if rng.random_bool(0.7) {
@@ -432,8 +466,9 @@ fn prepare_models(
                 break n;
             }
         };
-        spawn_car(&mut commands, &assets, &mut rng, node);
+        spawn_car(&mut commands, &assets, &mut rng, node, id);
     }
+    shared.next_car = shared.next_car.max(CAR_COUNT as u16);
 }
 
 fn pick_model(rng: &mut impl Rng) -> usize {
@@ -449,7 +484,7 @@ fn pick_model(rng: &mut impl Rng) -> usize {
 }
 
 /// Spawns a car somewhere along a random street leaving intersection `node`.
-fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, node: IVec2) {
+fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, node: IVec2, id: u16) {
     let dir = loop {
         let d = rng.random_range(0..4u8);
         if node_in_grid(node + dir_step(d)) {
@@ -459,6 +494,11 @@ fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, no
     let next = node + dir_step(dir);
     let model = pick_model(rng);
     let mut car = Car {
+        id,
+        legs: 0,
+        model: model as u8,
+        paint: rng.random_range(0..assets.paints.len()) as u8,
+        parts: ALL_PARTS,
         path: vec![lane_point(node, dir, true), lane_point(next, dir, false)],
         seg: 0,
         s: 0.0,
@@ -475,43 +515,289 @@ fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, no
     };
     car.s = rng.random_range(0.0..car.seg_len());
     car.speed = car.cruise;
+    let tf = Transform::from_translation(car.position()).looking_to(car.heading(), Vec3::Y);
+    spawn_car_entity(commands, assets, car, tf);
+}
 
-    let pos = car.position();
+/// Spawns `car`: its model, painted, with whichever parts it still has.
+fn spawn_car_entity(commands: &mut Commands, assets: &CarAssets, car: Car, tf: Transform) {
+    let model = car.model as usize % MODELS.len();
     let paint = if model == TAXI {
         assets.taxi_paint.clone()
     } else {
-        assets.paints[rng.random_range(0..assets.paints.len())].clone()
+        assets.paints[car.paint as usize % assets.paints.len()].clone()
     };
-    commands
-        .spawn((
-            Transform::from_translation(pos).looking_to(car.heading(), Vec3::Y),
-            Visibility::default(),
-            car,
-        ))
-        .with_children(|c| {
-            // The models face -Z, like a Transform::looking_to, and sit on the street.
-            for (kind, mesh, at) in &assets.models[model].parts {
-                let mut part = c.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(assets.material(*kind, &paint)), *at));
-                if kind.detachable() {
-                    part.insert(CarPart);
+    let have = car.parts;
+    commands.spawn((tf, Visibility::default(), car)).with_children(|c| {
+        // The models face -Z, like a Transform::looking_to, and sit on the street. Each
+        // part that can come off gets the next bit of Car::parts, in the model's order.
+        let mut bit = 0u8;
+        for (kind, mesh, at) in &assets.models[model].parts {
+            if kind.detachable() {
+                let this = bit;
+                bit += 1;
+                if this < 8 && have & 1 << this == 0 {
+                    continue; // already knocked off
                 }
+                c.spawn((CarPart(this), Mesh3d(mesh.clone()), MeshMaterial3d(assets.material(*kind, &paint)), *at));
+            } else {
+                c.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(assets.material(*kind, &paint)), *at));
             }
-        });
+        }
+    });
+}
+
+/// The sound of a part being knocked off a car.
+fn crunch(commands: &mut Commands, parts: &MeshParts, part: Entity) {
+    if let Ok((_, _, at, _, _)) = parts.get(part) {
+        sound::play(commands, Sfx::CarCrunch, Some(at.translation()), 0.7);
+    }
+}
+
+/// Breaks a car up into flying pieces (it's despawned).
+fn wreck(
+    commands: &mut Commands,
+    parts: &MeshParts,
+    children: &Query<&Children>,
+    assets: &DebrisAssets,
+    e: Entity,
+    fling: Vec3,
+    rng: &mut impl Rng,
+) {
+    // Shards of paint from the body (always the car's first child).
+    let body = children.get(e).ok().and_then(|c| c.first().copied());
+    if let Some((_, paint, at, _, _)) = body.and_then(|b| parts.get(b).ok()) {
+        debris::burst(commands, assets, Some(paint.0.clone()), at.translation(), fling, 14, 10.0, rng);
+        sound::play(commands, Sfx::Wreck, Some(at.translation()), 0.9);
+    }
+    debris::shatter(commands, parts, children, e, fling, 9.0, 0.4, rng);
+    commands.entity(e).despawn();
+}
+
+// ---------- the network ----------
+
+/// Writes everything about a car another game needs to carry on simulating it.
+pub(crate) fn write_car(car: &Car, tf: &Transform, w: &mut Writer) {
+    w.u16(car.id);
+    w.u32(car.legs);
+    w.u8(car.model);
+    w.u8(car.paint);
+    w.u8(car.parts);
+    w.vec3(tf.translation);
+    w.quat(tf.rotation);
+    w.u8(car.path.len() as u8);
+    car.path.iter().for_each(|&p| w.vec3(p));
+    w.u8(car.seg as u8);
+    w.f32(car.s);
+    w.u8(car.turn.0 as u8);
+    w.u8(car.turn.1 as u8);
+    w.f32(car.speed);
+    w.f32(car.cruise);
+    w.u16(car.node.x as u16);
+    w.u16(car.node.y as u16);
+    w.u8(car.dir);
+    w.f32(car.stuck);
+    w.f32(car.ghost);
+    w.f32(car.health);
+    match &car.loose {
+        Some(l) => {
+            w.u8(1 | (l.replaced as u8) << 1);
+            w.vec3(l.vel);
+            w.vec3(l.spin);
+            w.f32(l.rest);
+        }
+        None => w.u8(0),
+    }
+}
+
+/// Reads what `write_car` wrote: the car, and where it is.
+pub(crate) fn read_car(bytes: &[u8]) -> Option<(Car, Transform)> {
+    let mut r = Reader(bytes);
+    let id = r.u16()?;
+    let legs = r.u32()?;
+    let model = r.u8()? % MODELS.len() as u8;
+    let paint = r.u8()?;
+    let parts = r.u8()?;
+    let pos = r.vec3()?;
+    let rot = r.quat()?;
+    let n = r.u8()? as usize;
+    if !(2..=16).contains(&n) {
+        return None;
+    }
+    let path = (0..n).map(|_| r.vec3()).collect::<Option<Vec<_>>>()?;
+    let seg = r.u8()? as usize;
+    let s = r.f32()?;
+    let turn = (r.u8()? as usize, r.u8()? as usize);
+    if seg + 1 >= n || turn.1 >= n {
+        return None;
+    }
+    let speed = r.f32()?;
+    let cruise = r.f32()?;
+    let node = IVec2::new(r.u16()? as i16 as i32, r.u16()? as i16 as i32);
+    let dir = r.u8()? % 4;
+    let stuck = r.f32()?;
+    let ghost = r.f32()?;
+    let health = r.f32()?;
+    let flags = r.u8()?;
+    let loose = if flags & 1 != 0 {
+        Some(Loose { vel: r.vec3()?, spin: r.vec3()?, rest: r.f32()?, replaced: flags & 2 != 0 })
+    } else {
+        None
+    };
+    let car = Car {
+        id, legs, model, paint, parts, path, seg, s, turn, speed, cruise, node, dir, stuck, ghost, health, loose,
+        half: MODELS[model as usize].2,
+    };
+    Some((car, Transform::from_translation(pos).with_rotation(rot)))
+}
+
+impl Car {
+    pub(crate) fn id(&self) -> u16 {
+        self.id
+    }
+
+    /// For test logs.
+    pub(crate) fn debug(&self) -> String {
+        format!(
+            "path {} seg {} s {} turn {:?} speed {} node {} dir {} stuck {} ghost {} health {} loose {}",
+            self.path.len(), self.seg, self.s, self.turn, self.speed, self.node, self.dir, self.stuck, self.ghost, self.health,
+            self.loose.is_some()
+        )
+    }
+
+    /// Flying, rolling loose, or just knocked about: worth keeping others up to date on.
+    pub(crate) fn lively(&self) -> bool {
+        self.loose.is_some()
+    }
+}
+
+/// Followers: take on the host's cars (see world.rs). Cars it's told us about are set to
+/// its state, ones it hasn't heard of appear, ones it's wrecked break up, and ones it
+/// hasn't mentioned in a while (it doesn't have them) are dropped.
+#[allow(clippy::too_many_arguments)]
+fn mirror_cars(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut shared: ResMut<Shared>,
+    mut mirror: ResMut<Mirror>,
+    mut shattered: ResMut<Shattered>,
+    assets: Res<CarAssets>,
+    mut cars: Query<(Entity, &mut Car, &mut Transform)>,
+    detachable: Query<(Entity, &CarPart, &ChildOf)>,
+    (parts, children, debris_assets): (MeshParts, Query<&Children>, Res<DebrisAssets>),
+    mut mayhem: ResMut<Mayhem>,
+) {
+    if shared.host {
+        mirror.cars.clear();
+        mirror.car_roster.clear();
+        shattered.0.retain(|s| s.0 != Kind::Car);
+        return;
+    }
+    if assets.models.is_empty() {
+        return; // our car models haven't loaded yet: catch up once they have
+    }
+    let now = time.elapsed_secs();
+    for id in mirror.car_roster.drain(..) {
+        shared.heard_cars.insert(id, now);
+    }
+    let mut rng = rand::rng();
+    let mut by_id: HashMap<u16, Entity> = cars.iter().map(|(e, c, _)| (c.id, e)).collect();
+
+    for (_, id, fling) in shattered.0.iter().filter(|s| s.0 == Kind::Car) {
+        if let Some(e) = by_id.remove(id) {
+            wreck(&mut commands, &parts, &children, &debris_assets, e, *fling, &mut rng);
+            mayhem.wrecked += 1;
+        }
+        shared.heard_cars.remove(id);
+    }
+    shattered.0.retain(|s| s.0 != Kind::Car);
+
+    // The newest word on each car (several packets can arrive in one frame).
+    let mut latest: HashMap<u16, (Car, Transform)> = HashMap::new();
+    for bytes in mirror.cars.drain(..) {
+        if let Some((car, tf)) = read_car(&bytes) {
+            latest.insert(car.id, (car, tf));
+        }
+    }
+    for (id, (car, tf)) in latest {
+        shared.heard_cars.insert(id, now);
+        shared.next_car = shared.next_car.max(id.wrapping_add(1));
+        match by_id.get(&id).and_then(|&e| cars.get_mut(e).ok()) {
+            Some((e, mut here, mut here_tf)) if here.paint == car.paint && here.model == car.model => {
+                // Parts it's lost since we last heard come off.
+                let lost = here.parts & !car.parts;
+                if lost != 0 {
+                    for (part, bit, _) in detachable.iter().filter(|(_, b, p)| p.parent() == e && lost & 1 << b.0 != 0) {
+                        let fling = car.velocity() + Vec3::Y * 5.0;
+                        crunch(&mut commands, &parts, part);
+                        debris::break_off(&mut commands, &parts, part, fling, 5.0, 0.35, &mut rng);
+                        commands.entity(part).despawn();
+                        let _ = bit;
+                    }
+                }
+                shared.record_drift(here_tf.translation.distance(tf.translation));
+                *here = car;
+                *here_tf = tf;
+            }
+            other => {
+                if let Some((e, ..)) = other {
+                    commands.entity(e).despawn();
+                }
+                spawn_car_entity(&mut commands, &assets, car, tf);
+            }
+        }
+    }
+
+    for (e, car, _) in &cars {
+        if shared.forgotten(shared.heard_cars.get(&car.id), now) {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+/// The host: other players ramming cars (they deal with their own bumps and bruises).
+fn remote_rams(
+    time: Res<Time>,
+    remotes: Query<(Entity, &RemotePlayer, &Transform)>,
+    colliders: Res<CarColliders>,
+    mut hits: ResMut<CarHits>,
+    mut recent: Local<HashMap<(Entity, Entity), f32>>,
+) {
+    let now = time.elapsed_secs();
+    recent.retain(|_, t| now - *t < 0.5);
+    for (who, r, tf) in &remotes {
+        let vel = r.velocity();
+        for car in &colliders.0 {
+            let Some((_, normal)) = car.push_sphere(tf.translation, PLAYER_RADIUS) else {
+                continue;
+            };
+            let into = (vel - car.vel).dot(normal);
+            if into < 0.0 && !recent.contains_key(&(who, car.entity)) {
+                recent.insert((who, car.entity), now);
+                hits.0.push((car.entity, -into, vel));
+            }
+        }
+    }
 }
 
 /// Applies this frame's hits: dents knock parts off, and a car out of health breaks up.
+#[allow(clippy::too_many_arguments)]
 fn damage_cars(
     mut commands: Commands,
+    shared: Res<Shared>,
     mut hits: ResMut<CarHits>,
     mut cars: Query<&mut Car>,
-    detachable: Query<(Entity, &ChildOf), With<CarPart>>,
+    detachable: Query<(Entity, &CarPart, &ChildOf)>,
     parts: MeshParts,
     children: Query<&Children>,
     assets: Res<DebrisAssets>,
     mut mayhem: ResMut<Mayhem>,
     mut respawns: ResMut<CarRespawns>,
+    mut outbox: ResMut<Outbox>,
 ) {
-    if hits.0.is_empty() {
+    // Only the host damages cars (see world.rs); it sees the same hits.
+    if hits.0.is_empty() || !shared.host {
+        hits.0.clear();
         return;
     }
     // Several physics substeps can hit the same car in one frame: keep the hardest.
@@ -543,25 +829,23 @@ fn damage_cars(
 
         if car.health <= 0.0 {
             let fling = car_vel + hitter_vel * 0.4 + Vec3::Y * 7.0;
-            // Shards of paint from the body (always the car's first child).
-            let body = children.get(e).ok().and_then(|c| c.first().copied());
-            if let Some((_, paint, at, _, _)) = body.and_then(|b| parts.get(b).ok()) {
-                debris::burst(&mut commands, &assets, Some(paint.0.clone()), at.translation(), fling, 14, 10.0, &mut rng);
-            }
-            debris::shatter(&mut commands, &parts, &children, e, fling, 9.0, 0.4, &mut rng);
-            commands.entity(e).despawn();
+            wreck(&mut commands, &parts, &children, &assets, e, fling, &mut rng);
+            outbox.0.push(NetEvent::Wrecked { car: car.id, fling });
             mayhem.wrecked += 1;
             // A loose car was already replaced when it left traffic.
             if !car.loose.as_ref().is_some_and(|l| l.replaced) {
                 respawns.0.push(RESPAWN_DELAY);
             }
         } else if damage >= PART_DAMAGE {
-            let loose: Vec<Entity> = detachable.iter().filter(|(_, p)| p.parent() == e).map(|(c, _)| c).collect();
+            let loose: Vec<(Entity, u8)> =
+                detachable.iter().filter(|(_, _, p)| p.parent() == e).map(|(c, b, _)| (c, b.0)).collect();
             if !loose.is_empty() {
-                let part = loose[rng.random_range(0..loose.len())];
+                let (part, bit) = loose[rng.random_range(0..loose.len())];
                 let fling = car_vel + hitter_vel * 0.5 + Vec3::Y * 5.0;
+                crunch(&mut commands, &parts, part);
                 debris::break_off(&mut commands, &parts, part, fling, 5.0, 0.35, &mut rng);
                 commands.entity(part).despawn();
+                car.parts &= !(1 << bit);
             }
         }
     }
@@ -570,6 +854,7 @@ fn damage_cars(
 /// Brings in replacements for wrecked cars, away from the player.
 fn respawn_cars(
     mut commands: Commands,
+    mut shared: ResMut<Shared>,
     time: Res<Time>,
     mut respawns: ResMut<CarRespawns>,
     assets: Res<CarAssets>,
@@ -592,7 +877,8 @@ fn respawn_cars(
                 break n;
             }
         };
-        spawn_car(&mut commands, &assets, &mut rng, node);
+        let id = shared.new_car_id();
+        spawn_car(&mut commands, &assets, &mut rng, node, id);
         false
     });
 }
@@ -607,9 +893,9 @@ pub(crate) fn drive_cars(
     mut colliders: ResMut<CarColliders>,
     mut hits: ResMut<CarHits>,
     mut respawns: ResMut<CarRespawns>,
+    shared: Res<Shared>,
 ) {
     let dt = time.delta_secs().min(0.1);
-    let mut rng = rand::rng();
 
     // Snapshot of everything a car might need to brake for: (position, half length, is_car).
     let mut obstacles: Vec<(Vec3, f32, bool)> = cars
@@ -629,12 +915,13 @@ pub(crate) fn drive_cars(
     for (entity, mut car, mut tf) in &mut cars {
         let half = car.half;
         if let Some(l) = &mut car.loose {
-            if !l.replaced {
+            // (Replacing and clearing away cars is the host's job.)
+            if !l.replaced && shared.host {
                 l.replaced = true;
                 respawns.0.push(RESPAWN_DELAY);
             }
             roll(l, &mut tf, half, dt, &city, |impact, vel| hits.0.push((entity, impact, vel)));
-            if l.rest > CLEAR_AFTER && tf.translation.distance(player.translation) > CLEAR_DISTANCE {
+            if shared.host && l.rest > CLEAR_AFTER && tf.translation.distance(player.translation) > CLEAR_DISTANCE {
                 commands.entity(entity).despawn();
                 continue;
             }
@@ -710,7 +997,7 @@ pub(crate) fn drive_cars(
             if car.seg + 2 < car.path.len() {
                 car.seg += 1;
             } else {
-                car.next_path(&mut rng);
+                car.next_path();
             }
         }
 
@@ -793,4 +1080,69 @@ fn roll(l: &mut Loose, tf: &mut Transform, half: Vec3, dt: f32, city: &City, mut
     let still = grounded && l.vel.length() < 0.5;
     l.rest = if still { l.rest + dt } else { 0.0 };
     tf.translation = pos;
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn car_record_round_trip() {
+        let mut car = Car {
+            id: 4242,
+            legs: 17,
+            model: 3,
+            paint: 3,
+            parts: 0b1_0101,
+            path: vec![Vec3::new(1.0, 0.0, 2.0), Vec3::new(3.0, 0.0, 4.0), Vec3::new(5.0, 0.0, 9.0)],
+            seg: 1,
+            s: 2.5,
+            turn: (1, 2),
+            speed: 12.0,
+            cruise: 14.0,
+            node: IVec2::new(-1, 13),
+            dir: 3,
+            stuck: 0.5,
+            ghost: 1.0,
+            health: 42.0,
+            loose: None,
+            half: MODELS[3].2,
+        };
+        let tf = Transform::from_xyz(5.0, 0.2, -7.0).with_rotation(Quat::from_rotation_y(0.7));
+        // Driving, then loose.
+        for _ in 0..2 {
+            let mut w = Writer::default();
+            write_car(&car, &tf, &mut w);
+            let (back, back_tf) = read_car(&w.0).expect("reads back");
+            assert_eq!((back.id, back.legs, back.model, back.paint, back.parts), (car.id, car.legs, car.model, car.paint, car.parts));
+            assert_eq!(back.half, car.half);
+            assert_eq!((back.path.clone(), back.seg, back.s, back.turn), (car.path.clone(), car.seg, car.s, car.turn));
+            assert_eq!((back.speed, back.cruise, back.node, back.dir), (car.speed, car.cruise, car.node, car.dir));
+            assert_eq!((back.stuck, back.ghost, back.health), (car.stuck, car.ghost, car.health));
+            assert_eq!(back.loose.as_ref().map(|l| (l.vel, l.spin, l.rest, l.replaced)), car.loose.as_ref().map(|l| (l.vel, l.spin, l.rest, l.replaced)));
+            assert_eq!(back_tf.translation, tf.translation);
+            assert!(back_tf.rotation.angle_between(tf.rotation) < 1e-5);
+            car.loose = Some(Loose { vel: Vec3::new(1.0, 2.0, 3.0), spin: Vec3::Y, rest: 0.25, replaced: true });
+        }
+        // Garbage and truncation are refused.
+        let mut w = Writer::default();
+        write_car(&car, &tf, &mut w);
+        assert!(read_car(&w.0[..w.0.len() - 1]).is_none());
+        assert!(read_car(b"nope").is_none());
+    }
+
+    #[test]
+    fn every_game_picks_the_same_turns() {
+        let make = || Car {
+            id: 9, legs: 0, model: 0, paint: 0, parts: ALL_PARTS, half: MODELS[0].2,
+            path: vec![lane_point(IVec2::new(6, 6), 0, true), lane_point(IVec2::new(7, 6), 0, false)],
+            seg: 0, s: 0.0, turn: (0, 0), speed: 0.0, cruise: 12.0, node: IVec2::new(7, 6), dir: 0,
+            stuck: 0.0, ghost: 0.0, health: CAR_HEALTH, loose: None,
+        };
+        let (mut a, mut b) = (make(), make());
+        for _ in 0..20 {
+            a.next_path();
+            b.next_path();
+            assert_eq!((a.node, a.dir, a.path.clone()), (b.node, b.dir, b.path.clone()));
+        }
+    }
 }

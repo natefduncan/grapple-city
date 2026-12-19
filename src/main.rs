@@ -14,6 +14,7 @@
 //!   (wall run)   in the air, move fast along a wall while holding a direction
 //!   F / middle   fire the bazooka (see weapons.rs)
 //!   R            respawn
+//!   M            mute / unmute (see sound.rs)
 //!
 //! Controllers (PS4 DualShock and others) work too; see pad.rs for the layout.
 //!
@@ -44,6 +45,7 @@ mod pedestrians;
 mod settings;
 mod shadows;
 mod sky;
+mod sound;
 mod streets;
 mod traffic;
 mod tricks;
@@ -52,6 +54,8 @@ mod wallrun;
 mod zip;
 mod tow;
 mod weapons;
+mod wire;
+mod world;
 
 use city::{raycast, City};
 
@@ -129,14 +133,18 @@ fn main() {
             debris::DebrisPlugin,
             injury::InjuryPlugin,
             weapons::WeaponsPlugin,
+            world::WorldPlugin,
             pad::PadPlugin,
             anim::AnimPlugin,
             sky::SkyPlugin,
             tricks::TricksPlugin,
+        ))
+        .add_plugins((
             settings::SettingsPlugin,
             menu::MenuPlugin,
             shadows::ShadowsPlugin,
             zip::ZipPlugin,
+            sound::SoundPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -171,6 +179,7 @@ fn main() {
         .add_observer(tint_pip)
         .add_systems(Update, tow::track.after(grapple_input).after(traffic::drive_cars).before(simulate))
         .add_systems(Update, tow::apply.after(simulate).before(pedestrians::collide))
+        .add_systems(Update, tow::apply_remote.run_if(world::hosting).after(tow::apply).before(pedestrians::collide))
         .add_systems(Update, tow::debug_tow.after(grapple_input).before(tow::track))
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
@@ -597,7 +606,7 @@ struct SpeedText;
 struct HelpText;
 
 const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-     RMB: reel in | V / mouse back: web zip | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
+     RMB: reel in | V / mouse back: web zip | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | M: mute | F11: fullscreen\n\
      Controller: L stick move | R stick look | R2 grapple | L2 web zip | Circle reel | X jump | L1/L3 sprint | \
      R1 bazooka | Triangle respawn | Options menu\n\
      Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";
@@ -748,6 +757,8 @@ fn setup_player(
             ..default()
         },
         Transform::from_translation(SPAWN + Vec3::new(0.0, 3.0, 7.0)),
+        // Sounds out in the world are heard from the camera (see sound.rs).
+        SpatialListener::new(1.0),
     ));
 }
 
@@ -1249,6 +1260,7 @@ fn grapple_input(
 }
 
 fn simulate(
+    mut commands: Commands,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -1300,9 +1312,10 @@ fn simulate(
             if inj.jump_factor() > 0.0 {
                 p.vel.y = JUMP_SPEED * inj.jump_factor();
                 p.grounded = false;
+                sound::play(&mut commands, sound::Sfx::Jump, None, 0.35);
             }
-        } else if matches!(*grapple, Grapple::Idle) {
-            p.wall.try_jump(&mut p.vel, input);
+        } else if matches!(*grapple, Grapple::Idle) && p.wall.try_jump(&mut p.vel, input) {
+            sound::play(&mut commands, sound::Sfx::Jump, None, 0.45);
         }
     }
 

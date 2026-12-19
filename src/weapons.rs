@@ -19,8 +19,9 @@ use crate::{
     city::{ray_aabb, raycast, City},
     debris::{self, Debris, DebrisAssets},
     injury::{Impacts, Injuries, Surface},
-    net::{Inbox, NetEvent, Outbox, RemotePlayer},
+    net::{DamageInbox, Inbox, NetEvent, Outbox, RemotePlayer},
     pedestrians::{KnockCount, Pedestrian},
+    sound::{self, Sfx},
     streets::ground_height,
     traffic::{CarColliders, CarHits},
     CamRig, Grapple, MouseLook, Player, PLAYER_RADIUS,
@@ -39,6 +40,9 @@ const BLAST_HIT: f32 = 65.0;
 /// How hard a blast throws things at its centre (m/s).
 const BLAST_PUSH: f32 = 32.0;
 const SMOKE_EVERY: f32 = 0.03;
+/// Blasts from other games' damage logs replayed per frame, so catching up on a lot of
+/// damage doesn't stall the game.
+const REPLAY_PER_FRAME: usize = 6;
 
 pub struct WeaponsPlugin;
 
@@ -53,7 +57,7 @@ impl Plugin for WeaponsPlugin {
             .add_systems(Update, debug_bazooka.before(fire))
             .add_systems(
                 Update,
-                (incoming, fly_rockets, explode, crate::city::refresh_lots)
+                (incoming, fly_rockets, explode, replay_damage, crate::city::refresh_lots)
                     .chain()
                     .after(crate::simulate)
                     .before(crate::pedestrians::collide),
@@ -136,7 +140,7 @@ fn setup_weapons(
 }
 
 fn spawn_rocket(commands: &mut Commands, fx: &FxAssets, from: Vec3, dir: Vec3, owner: Option<u64>, id: u32) {
-    commands
+    let rocket = commands
         .spawn((
             Rocket { vel: dir * ROCKET_SPEED, age: 0.0, owner, id, smoke: 0.0 },
             Transform::from_translation(from).looking_to(dir, Vec3::Y),
@@ -154,7 +158,9 @@ fn spawn_rocket(commands: &mut Commands, fx: &FxAssets, from: Vec3, dir: Vec3, o
                 MeshMaterial3d(fx.flame.clone()),
                 Transform::from_xyz(0.0, 0.0, 0.5).with_scale(Vec3::splat(0.2)),
             ));
-        });
+        })
+        .id();
+    sound::attach_loop(commands, rocket, Sfx::RocketHiss, 0.3);
 }
 
 fn spawn_fx(commands: &mut Commands, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, at: Vec3, fx: Fx) {
@@ -166,6 +172,7 @@ fn launch(commands: &mut Commands, fx: &FxAssets, launcher: &mut Launcher, outbo
     launcher.next_rocket += 1;
     launcher.reload = RELOAD;
     spawn_rocket(commands, fx, from, dir, None, launcher.next_rocket);
+    sound::play(commands, Sfx::RocketLaunch, None, 0.6);
     outbox.0.push(NetEvent::Fire { rocket: launcher.next_rocket, from, dir });
 }
 
@@ -212,17 +219,24 @@ fn incoming(
     fx: Res<FxAssets>,
     mut inbox: ResMut<Inbox>,
     mut blasts: ResMut<Blasts>,
+    mut shattered: ResMut<crate::world::Shattered>,
     rockets: Query<(Entity, &Rocket)>,
 ) {
     for (peer, ev) in inbox.0.drain(..) {
         match ev {
-            NetEvent::Fire { rocket, from, dir } => spawn_rocket(&mut commands, &fx, from, dir, Some(peer), rocket),
+            NetEvent::Fire { rocket, from, dir } => {
+                spawn_rocket(&mut commands, &fx, from, dir, Some(peer), rocket);
+                sound::play(&mut commands, Sfx::RocketLaunch, Some(from), 0.6);
+            }
             NetEvent::Explode { rocket, at } => {
                 if let Some((e, _)) = rockets.iter().find(|(_, r)| r.owner == Some(peer) && r.id == rocket) {
                     commands.entity(e).despawn();
                 }
                 blasts.0.push(at);
             }
+            // The host's wrecks and splatters (see world.rs).
+            NetEvent::Wrecked { car, fling } => shattered.0.push((crate::tow::Kind::Car, car, fling)),
+            NetEvent::Splatted { ped, vel } => shattered.0.push((crate::tow::Kind::Person, ped, vel)),
         }
     }
 }
@@ -350,6 +364,7 @@ fn explode(
             let size = rng.random_range(1.2..2.4);
             spawn_fx(&mut commands, &fx.ball, mat, at + off, Fx { age: 0.0, life: rng.random_range(1.2..2.2), size, peak: 0.2, drift });
         }
+        sound::play(&mut commands, Sfx::Explosion, Some(at), 1.0);
         let cam_d = camera.translation.distance(at);
         shake.0 = shake.0.max((1.0 - cam_d / 90.0).clamp(0.0, 1.0));
 
@@ -360,6 +375,10 @@ fn explode(
             debris::burst(&mut commands, &debris_assets, Some(m), at, Vec3::ZERO, 24, 14.0, &mut rng);
         }
         stats.fallen += damage.fallen.len();
+        if !damage.fallen.is_empty() {
+            let loud = 0.4 + (damage.fallen.len() as f32 / 200.0).min(0.6);
+            sound::play(&mut commands, Sfx::Crumble, Some(at), loud);
+        }
         for (centre, size, color) in damage.fallen {
             let m = material(color, &mut materials);
             let vel = away(centre) * rng.random_range(0.5..3.0) + Vec3::new(rng.random_range(-1.0..1.0), 0.0, rng.random_range(-1.0..1.0));
@@ -537,7 +556,10 @@ fn debug_bazooka(
             shot(&mut commands, "rubble");
             *stage = 8;
         }
-        8 if t > 12.0 => {
+        // GRAPPLE_AUTOPILOT_LINGER=<seconds> stays open longer, to show the damage to a
+        // game that joins late (see net.rs, test "net_late").
+        8 if t > 12.0 + std::env::var("GRAPPLE_AUTOPILOT_LINGER").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0) => {
+            info!("bazooka test: damage log {} blasts, digest {:016x}", city.damage.len(), city.damage.digest());
             exit.write(AppExit::Success);
             *stage = 10;
         }
@@ -546,5 +568,36 @@ fn debug_bazooka(
             *stage = 10;
         }
         _ => {}
+    }
+}
+
+/// Applies damage other players' games have and ours doesn't (see net.rs): quietly, with
+/// no explosion, as it happened a while ago. A few a frame.
+fn replay_damage(mut city: ResMut<City>, mut inbox: ResMut<DamageInbox>, mut grapple: ResMut<Grapple>) {
+    if inbox.0.is_empty() {
+        return;
+    }
+    let mut done = 0;
+    let mut applied = false;
+    while done < REPLAY_PER_FRAME {
+        let Some((at, radius)) = inbox.0.pop() else {
+            break;
+        };
+        if city.damage.contains(at, radius) {
+            continue;
+        }
+        city.blast(at, radius);
+        applied = true;
+        done += 1;
+    }
+    if applied {
+        let hooked = match *grapple {
+            Grapple::Attached { anchor, body: None, .. } => Some(anchor),
+            Grapple::Flying { target, body: None, .. } => Some(target),
+            _ => None,
+        };
+        if hooked.is_some_and(|h| !city.solid_near(h, 0.3)) {
+            *grapple = Grapple::Idle;
+        }
     }
 }

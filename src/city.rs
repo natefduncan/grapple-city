@@ -7,9 +7,13 @@
 //! damaged block's voxels are merged back into as few boxes as possible after each hit.
 //!
 //! Every game builds the same city from a fixed seed and applies the same explosions
-//! (net.rs shares them), so damage looks the same for everyone.
+//! (net.rs shares them), so damage looks the same for everyone. What a set of blasts does
+//! doesn't depend on the order they happen in: carving only removes cells, and a cell
+//! that falls was already cut off from the ground, so removing it can't cut off anything
+//! else. So games can swap their `DamageLog`s and replay whatever blasts they've missed
+//! (someone who joined late, say), in any order, and end up with the same city.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::{asset::RenderAssetUsages, mesh::Indices, prelude::*, render::render_resource::PrimitiveTopology};
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -45,6 +49,55 @@ pub struct City {
     lots: Vec<Lot>,
     /// Blocks whose meshes are out of date.
     dirty: Vec<usize>,
+    /// Every blast that has reached a building.
+    pub damage: DamageLog,
+}
+
+/// Every blast that has damaged the city: (where, radius), in the order applied here.
+#[derive(Default)]
+pub struct DamageLog {
+    blasts: Vec<(Vec3, f32)>,
+    seen: HashSet<[u32; 4]>,
+    digest: u64,
+}
+
+impl DamageLog {
+    fn key(at: Vec3, radius: f32) -> [u32; 4] {
+        [at.x.to_bits(), at.y.to_bits(), at.z.to_bits(), radius.to_bits()]
+    }
+
+    pub fn contains(&self, at: Vec3, radius: f32) -> bool {
+        self.seen.contains(&Self::key(at, radius))
+    }
+
+    fn record(&mut self, at: Vec3, radius: f32) {
+        let key = Self::key(at, radius);
+        if self.seen.insert(key) {
+            self.blasts.push((at, radius));
+            // Order doesn't matter, so neither does it to the digest.
+            let mut h = 0x9E37_79B9_7F4A_7C15u64;
+            for k in key {
+                h = (h ^ k as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 31;
+            }
+            self.digest ^= h;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.blasts.len()
+    }
+
+    /// Identifies the set of blasts: two logs with the same digest hold the same blasts.
+    pub fn digest(&self) -> u64 {
+        self.digest
+    }
+
+    /// Up to `n` blasts starting at `from` (wrapping round to the start).
+    pub fn chunk(&self, from: usize, n: usize) -> impl Iterator<Item = (Vec3, f32)> + '_ {
+        let len = self.blasts.len();
+        (0..n.min(len)).map(move |i| self.blasts[(from + i) % len])
+    }
 }
 
 /// What an explosion did to the buildings.
@@ -59,7 +112,7 @@ pub struct Damage {
 impl City {
     fn new(lots: Vec<Lot>) -> Self {
         let cells = lots.iter().map(Lot::collision_boxes).collect();
-        let mut city = Self { boxes: Vec::new(), cells, lots, dirty: Vec::new() };
+        let mut city = Self { boxes: Vec::new(), cells, lots, dirty: Vec::new(), damage: DamageLog::default() };
         city.boxes = city.cells.concat();
         city
     }
@@ -98,6 +151,7 @@ impl City {
                 if !reaches {
                     continue;
                 }
+                self.damage.record(at, radius);
                 if lot.grid.is_none() {
                     lot.voxelize();
                 }
@@ -980,6 +1034,45 @@ mod tests {
             parts.push(Part { min, max, kind: PartKind::Parapet(0) });
         }
         Lot { origin: Vec3::ZERO, buildings: vec![b], parts, decor: Vec::new(), grid: None }
+    }
+
+    #[test]
+    fn blasts_in_any_order_leave_the_same_city() {
+        // Into the same building: overlapping holes, then the ground floor all round.
+        let mut blasts = vec![Vec3::new(38.0, 7.0, -30.5), Vec3::new(38.0, 9.0, -28.0), Vec3::new(30.0, 12.0, -8.0)];
+        for i in 0..=10 {
+            let s = i as f32 / 10.0;
+            blasts.push(Vec3::new(23.75 + 14.25 * s, 2.5, -38.0));
+            blasts.push(Vec3::new(23.75 + 14.25 * s, 2.5, -8.0));
+            blasts.push(Vec3::new(23.75, 2.5, -38.0 + 30.0 * s));
+            blasts.push(Vec3::new(38.0, 2.5, -38.0 + 30.0 * s));
+        }
+        let lots = || generate().1;
+        let mut a = City::new(lots());
+        let mut b = City::new(lots());
+        for &p in &blasts {
+            a.blast(p, 3.5);
+        }
+        // Reversed and shuffled about, with repeats.
+        let mut order: Vec<Vec3> = blasts.iter().rev().copied().collect();
+        order.rotate_left(7);
+        order.extend_from_slice(&blasts[..5]);
+        for &p in &order {
+            b.blast(p, 3.5);
+        }
+        let sorted = |c: &City| {
+            let mut v: Vec<[u32; 6]> = c.boxes.iter().map(|(lo, hi)| {
+                [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z].map(f32::to_bits)
+            }).collect();
+            v.sort();
+            v
+        };
+        assert!(a.boxes.len() < City::new(lots()).boxes.len() + 1000, "the building didn't come down");
+        assert_eq!(sorted(&a), sorted(&b));
+        assert_eq!(a.damage.digest(), b.damage.digest());
+        // (The corners of the ground floor come up twice.)
+        let unique: HashSet<[u32; 3]> = blasts.iter().map(|p| p.to_array().map(f32::to_bits)).collect();
+        assert_eq!(a.damage.len(), unique.len());
     }
 
     #[test]

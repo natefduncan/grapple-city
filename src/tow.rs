@@ -10,6 +10,10 @@
 //! `simulate` (main.rs) does the rope physics and adds up what the rope did to the other
 //! end in `Hooked::tug` and `Hooked::pull`; `apply` passes that on to the person or car.
 //! `track` keeps the hook stuck to them as they move, and drops it if they're destroyed.
+//!
+//! In multiplayer the host's copy of a car or person is the real one (see world.rs), so a
+//! follower also sends its rope's pull to the host (`world::TowOut`), which applies it
+//! there (`apply_remote`).
 
 use bevy::prelude::*;
 
@@ -17,6 +21,7 @@ use crate::{
     city::ray_aabb,
     pedestrians::Pedestrian,
     traffic::{Car, CAR_HALF},
+    world::{Shared, TowIn, TowOut},
     Grapple,
 };
 
@@ -144,8 +149,11 @@ pub fn track(
     }
 }
 
-/// Hands what the rope did this frame on to the person or car at the other end.
+/// Hands what the rope did this frame on to the person or car at the other end (and,
+/// if they're the host's, tells the host).
 pub fn apply(
+    shared: Res<Shared>,
+    mut out: ResMut<TowOut>,
     mut grapple: ResMut<Grapple>,
     mut peds: Query<(&mut Transform, &mut Pedestrian)>,
     mut cars: Query<(&mut Transform, &mut Car), Without<Pedestrian>>,
@@ -156,23 +164,53 @@ pub fn apply(
     if h.tug == Vec3::ZERO && h.pull == Vec3::ZERO {
         return;
     }
-    match h.body.kind {
-        Kind::Person => {
-            if let Ok((mut tf, mut ped)) = peds.get_mut(h.body.entity) {
-                tf.translation += h.pull;
-                ped.tug(h.tug);
+    let (kind, local, dv, dx) = (h.body.kind, h.body.local, h.tug, h.pull);
+    let id = match kind {
+        Kind::Person => peds.get_mut(h.body.entity).ok().map(|(mut tf, mut ped)| {
+            tf.translation += dx;
+            ped.tug(dv);
+            ped.id()
+        }),
+        Kind::Car => cars.get_mut(h.body.entity).ok().map(|(mut tf, mut car)| {
+            tf.translation += dx;
+            car.tow(dv, tf.rotation * (local - Vec3::Y * CAR_HALF.y));
+            car.id()
+        }),
+    };
+    h.tug = Vec3::ZERO;
+    h.pull = Vec3::ZERO;
+    if let (Some(id), false) = (id, shared.host) {
+        // Added up until the next packet goes.
+        out.0 = Some(match out.0 {
+            Some((k, i, _, sum_dv, sum_dx)) if k == kind && i == id => (kind, id, local, sum_dv + dv, sum_dx + dx),
+            _ => (kind, id, local, dv, dx),
+        });
+    }
+}
+
+/// The host: other players' ropes pulling on its cars and people.
+pub fn apply_remote(
+    mut tows: ResMut<TowIn>,
+    mut peds: Query<(&mut Transform, &mut Pedestrian)>,
+    mut cars: Query<(&mut Transform, &mut Car), Without<Pedestrian>>,
+) {
+    for (kind, id, local, dv, dx) in tows.0.drain(..) {
+        match kind {
+            Kind::Person => {
+                if let Some((mut tf, mut ped)) = peds.iter_mut().find(|(_, p)| p.id() == id) {
+                    tf.translation += dx;
+                    ped.tug(dv);
+                }
             }
-        }
-        Kind::Car => {
-            if let Ok((mut tf, mut car)) = cars.get_mut(h.body.entity) {
-                tf.translation += h.pull;
-                let lever = tf.rotation * (h.body.local - Vec3::Y * CAR_HALF.y);
-                car.tow(h.tug, lever);
+            Kind::Car => {
+                if let Some((mut tf, mut car)) = cars.iter_mut().find(|(_, c)| c.id() == id) {
+                    tf.translation += dx;
+                    let lever = tf.rotation * (local - Vec3::Y * CAR_HALF.y);
+                    car.tow(dv, lever);
+                }
             }
         }
     }
-    h.tug = Vec3::ZERO;
-    h.pull = Vec3::ZERO;
 }
 
 /// Autopilot test "tow" (GRAPPLE_AUTOPILOT_TEST=tow): hooks a person and swings them
