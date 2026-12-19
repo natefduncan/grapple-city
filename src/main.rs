@@ -42,6 +42,7 @@ mod streets;
 mod traffic;
 mod voxels;
 mod wallrun;
+mod tow;
 mod weapons;
 
 use city::{raycast, City};
@@ -59,6 +60,8 @@ const MIN_ROPE: f32 = 3.0;
 const HOOK_RANGE: f32 = 140.0;
 const HOOK_SPEED: f32 = 260.0;
 const GROUND_YANK: f32 = 14.0;
+/// How hard hooking someone pulls them towards you.
+const PERSON_YANK: f32 = 12.0;
 const AUTO_REEL_SPEED: f32 = 30.0;
 const GROUND_CLEARANCE: f32 = 3.0;
 const RELEASE_BOOST: f32 = 4.0;
@@ -142,6 +145,9 @@ fn main() {
             )
                 .chain(),
         )
+        .add_systems(Update, tow::track.after(grapple_input).after(traffic::drive_cars).before(simulate))
+        .add_systems(Update, tow::apply.after(simulate).before(pedestrians::collide))
+        .add_systems(Update, tow::debug_tow.after(grapple_input).before(tow::track))
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
         .add_systems(Update, debug_wall.before(simulate).after(grapple_input))
@@ -497,7 +503,7 @@ fn debug_autopilot(
     } else if *step == 1 && t > 2.3 {
         info!("autopilot aim = {:?}", aim.0);
         if let Some(target) = aim.0 {
-            *grapple = Grapple::Flying { pos: ptf.translation, target };
+            *grapple = Grapple::Flying { pos: ptf.translation, target, body: None };
         }
         *step = 2;
     } else if *step >= 2 && *step < 12 && t > 2.3 + 0.4 * (*step - 1) as f32 {
@@ -562,8 +568,9 @@ enum Grapple {
     #[default]
     Idle,
     /// Hook is in flight towards `target`; `pos` is its current position.
-    Flying { pos: Vec3, target: Vec3 },
-    Attached { anchor: Vec3, length: f32 },
+    Flying { pos: Vec3, target: Vec3, body: Option<tow::Hooked> },
+    /// `body` is set when the hook is in a person or a car rather than a building.
+    Attached { anchor: Vec3, length: f32, body: Option<tow::Hooked> },
 }
 
 #[derive(Resource)]
@@ -607,7 +614,7 @@ struct DebugInput {
 
 /// Where the crosshair currently points, if it is a valid hook target.
 #[derive(Resource, Default)]
-struct Aim(Option<Vec3>);
+struct Aim(Option<Vec3>, Option<tow::Body>);
 
 // ---------- setup ----------
 
@@ -995,14 +1002,24 @@ fn aim(
     city: Res<City>,
     camera: Single<&Transform, With<Camera3d>>,
     player: Single<&Transform, With<Player>>,
+    cars: Query<(Entity, &Transform), With<traffic::Car>>,
+    peds: Query<(Entity, &Transform), With<pedestrians::Pedestrian>>,
     mut aim: ResMut<Aim>,
 ) {
     let origin = camera.translation;
     let dir = camera.forward().as_vec3();
     let reach = HOOK_RANGE + origin.distance(player.translation);
-    aim.0 = raycast(&city, origin, dir, reach)
-        .map(|t| origin + dir * t)
-        .filter(|hit| hit.distance(player.translation) <= HOOK_RANGE);
+    let wall = raycast(&city, origin, dir, reach);
+    // People and cars in front of the wall take the hook instead. Not ones right by the
+    // camera (between it and you), though.
+    let near = origin.distance(player.translation);
+    let body = tow::raycast_bodies(origin, dir, wall.unwrap_or(reach), &cars, &peds).filter(|(t, _)| *t > near);
+    let (t, body) = match (wall, body) {
+        (_, Some((t, b))) => (Some(t), Some(b)),
+        (w, None) => (w, None),
+    };
+    let hit = t.map(|t| origin + dir * t).filter(|hit| hit.distance(player.translation) <= HOOK_RANGE);
+    *aim = Aim(hit, body.filter(|_| hit.is_some()));
 }
 
 fn grapple_input(
@@ -1029,6 +1046,7 @@ fn grapple_input(
             *grapple = Grapple::Flying {
                 pos: tf.translation + Vec3::Y * 0.8,
                 target,
+                body: aim.1.map(tow::Hooked::new),
             };
         }
     }
@@ -1111,23 +1129,34 @@ fn simulate(
         let mut pos = tf.translation;
 
         // Hook flight
-        if let Grapple::Flying { pos: hook, target } = *grapple {
+        if let Grapple::Flying { pos: hook, target, mut body } = *grapple {
             let to = target - hook;
             let step = HOOK_SPEED * dt;
             if to.length() <= step {
                 let length = pos.distance(target);
-                *grapple = Grapple::Attached { anchor: target, length };
-                if p.grounded {
-                    // Yank: launch off the street towards the anchor.
-                    let dir = (target - pos).normalize_or_zero();
-                    p.vel += dir * GROUND_YANK;
-                    p.vel.y = p.vel.y.max(8.0);
-                    p.grounded = false;
+                let dir = (target - pos).normalize_or_zero();
+                match &mut body {
+                    // Hooking someone yanks them off their feet, towards you.
+                    Some(h) if h.body.kind == tow::Kind::Person => {
+                        let yank = -dir * PERSON_YANK + Vec3::Y * 6.0;
+                        h.vel += yank;
+                        h.tug += yank;
+                    }
+                    Some(_) => {}
+                    None if p.grounded => {
+                        // Yank: launch off the street towards the anchor.
+                        p.vel += dir * GROUND_YANK;
+                        p.vel.y = p.vel.y.max(8.0);
+                        p.grounded = false;
+                    }
+                    None => {}
                 }
+                *grapple = Grapple::Attached { anchor: target, length, body };
             } else {
                 *grapple = Grapple::Flying {
                     pos: hook + to.normalize() * step,
                     target,
+                    body,
                 };
             }
         }
@@ -1141,15 +1170,20 @@ fn simulate(
         p.vel.y -= GRAVITY * gravity_scale * dt;
         let mut pull_speed = 0.0;
         match *grapple {
-            Grapple::Attached { anchor, ref mut length } => {
-                let rope_dir = (anchor - pos).normalize_or_zero();
+            Grapple::Attached { ref mut anchor, ref mut length, ref body } => {
+                // Whoever the hook is in keeps moving.
+                if let Some(h) = body {
+                    *anchor += h.vel * dt;
+                }
+                let rope_dir = (*anchor - pos).normalize_or_zero();
                 // Pump: push perpendicular to the rope.
                 let pump = input - rope_dir * input.dot(rope_dir);
                 p.vel += pump * SWING_PUMP * dt;
                 // Rope too long to swing (the bottom of the arc would be below the street)?
                 // Take up the slack automatically so you always swing clear of the ground.
+                // (Not on a rope to a person or car: that's for dragging them about.)
                 let max_len = (anchor.y - GROUND_CLEARANCE).max(MIN_ROPE);
-                pull_speed = if *length > max_len {
+                pull_speed = if body.is_none() && *length > max_len {
                     AUTO_REEL_SPEED
                 } else if reeling {
                     REEL_SPEED
@@ -1180,23 +1214,33 @@ fn simulate(
 
         pos += p.vel * dt;
 
-        // Rope constraint: an inextensible rope only pulls, never pushes.
-        if let Grapple::Attached { anchor, length } = *grapple {
-            let d = pos - anchor;
+        // Rope constraint: an inextensible rope only pulls, never pushes. Tied to a
+        // building it moves only you; tied to a person or a car it moves both ends, the
+        // lighter more (see tow.rs).
+        if let Grapple::Attached { ref mut anchor, length, ref mut body } = *grapple {
+            let d = pos - *anchor;
             let dist = d.length();
             if dist > length {
                 let n = d / dist;
-                pos = anchor + n * length;
-                let outward = p.vel.dot(n);
-                if outward > 0.0 {
-                    p.vel -= n * outward;
-                }
-                // A taut rope that is being reeled pulls you in at least at reel speed.
+                let share = body.map_or(1.0, |h| h.share);
+                let excess = dist - length;
+                pos -= n * excess * share;
+                let dx = n * excess * (1.0 - share);
+                *anchor += dx;
+                // The relative speed along the rope to take out (it's stretching) or put in
+                // (a taut rope being reeled pulls the ends together at least at reel speed).
+                let other_vel = body.map_or(Vec3::ZERO, |h| h.vel);
+                let outward = (p.vel - other_vel).dot(n);
+                let mut fix = outward.max(0.0);
                 if pull_speed > 0.0 && length > MIN_ROPE {
-                    let inward = -p.vel.dot(n);
-                    if inward < pull_speed {
-                        p.vel -= n * (pull_speed - inward);
-                    }
+                    fix = fix.max(outward + pull_speed);
+                }
+                p.vel -= n * fix * share;
+                if let Some(h) = body.as_mut() {
+                    let dv = n * fix * (1.0 - share);
+                    h.vel += dv;
+                    h.tug += dv;
+                    h.pull += dx;
                 }
             }
         }
@@ -1376,6 +1420,7 @@ fn update_hud(
         Grapple::Idle if player.wall.running_on().is_some() => "wall running",
         Grapple::Idle => "free",
         Grapple::Flying { .. } => "hook out",
+        Grapple::Attached { body: Some(h), .. } => h.label(),
         Grapple::Attached { .. } => "swinging",
     };
     let fps = diagnostics

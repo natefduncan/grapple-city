@@ -369,9 +369,10 @@ fn explode(
 
         // A hook in something that's gone comes loose.
         let hooked = match *grapple {
-            Grapple::Attached { anchor, .. } => Some(anchor),
-            Grapple::Flying { target, .. } => Some(target),
-            Grapple::Idle => None,
+            // (A hook in a person or a car comes loose when they're destroyed: tow.rs.)
+            Grapple::Attached { anchor, body: None, .. } => Some(anchor),
+            Grapple::Flying { target, body: None, .. } => Some(target),
+            _ => None,
         };
         if hooked.is_some_and(|h| !city.solid_near(h, 0.3)) {
             *grapple = Grapple::Idle;

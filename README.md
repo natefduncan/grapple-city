@@ -119,13 +119,20 @@ the project folder; to run the `.exe` on its own, keep an `assets/` folder next 
   The blast knocks down or splatters people, wrecks cars, and throws you (and injures
   you if you're close, so don't fire at a wall you're hugging). You need at least one arm
   to fire; it reloads in under a second.
+- **Grappling people and cars:** the hook catches people and cars as well as buildings.
+  The rope then pulls on both ends, the lighter one more. People are lighter than you,
+  so hooking someone yanks them off their feet; reel them in (right mouse / L2) or leap
+  and swing them about (into a wall, if you're feeling mean). Cars are heavier than you,
+  so a passing car mostly drags you along behind it. A car you pull on leaves the
+  traffic for good and rolls, skids and tumbles under physics; a replacement joins the
+  traffic elsewhere. Let go as usual.
 - **Buildings** are smooth boxes until the first rocket hits a block. That block then
   becomes 0.5 m voxels: each blast blows a ragged hole, and anything no longer connected
   to the ground (say, a building whose ground floor you've blown out all the way round)
   breaks into chunks and falls. Collision follows the holes, so you can fly through them.
 
 Tuning constants are at the top of `src/injury.rs`, `src/pedestrians.rs`,
-`src/traffic.rs` and `src/weapons.rs`; the voxel size is `VOXEL` in `src/voxels.rs`.
+`src/traffic.rs`, `src/weapons.rs` and `src/tow.rs`; the voxel size is `VOXEL` in `src/voxels.rs`.
 
 ## Multiplayer (LAN)
 
