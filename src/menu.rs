@@ -24,17 +24,23 @@ enum Item {
     InvertY,
     Fov,
     Shadows,
+    Ssao,
+    Bloom,
+    Clouds,
     Fullscreen,
     Quit,
 }
 
-const ITEMS: [Item; 8] = [
+const ITEMS: [Item; 11] = [
     Item::Resume,
     Item::MouseSens,
     Item::PadLook,
     Item::InvertY,
     Item::Fov,
     Item::Shadows,
+    Item::Ssao,
+    Item::Bloom,
+    Item::Clouds,
     Item::Fullscreen,
     Item::Quit,
 ];
@@ -48,6 +54,9 @@ impl Item {
             Item::InvertY => "Invert look up/down",
             Item::Fov => "Field of view",
             Item::Shadows => "Shadows",
+            Item::Ssao => "Ambient occlusion",
+            Item::Bloom => "Bloom",
+            Item::Clouds => "Clouds",
             Item::Fullscreen => "Fullscreen",
             Item::Quit => "Quit game",
         }
@@ -62,6 +71,9 @@ impl Item {
             Item::InvertY => on_off(s.invert_y),
             Item::Fov => format!("{:.0} deg", s.fov),
             Item::Shadows => s.shadows.name().to_string(),
+            Item::Ssao => s.ssao.name().to_string(),
+            Item::Bloom => s.bloom.name().to_string(),
+            Item::Clouds => on_off(s.clouds),
             Item::Fullscreen => on_off(fullscreen),
             Item::Resume | Item::Quit => return None,
         })
@@ -118,6 +130,8 @@ fn build_menu(mut commands: Commands) {
                 height: Val::Percent(100.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                // Keep clear of the controls list at the top and the stats at the bottom.
+                padding: UiRect { top: Val::Px(72.0), bottom: Val::Px(52.0), ..default() },
                 ..default()
             },
             BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
@@ -130,7 +144,7 @@ fn build_menu(mut commands: Commands) {
                     flex_direction: FlexDirection::Column,
                     width: Val::Px(460.0),
                     padding: UiRect::all(Val::Px(22.0)),
-                    row_gap: Val::Px(6.0),
+                    row_gap: Val::Px(3.0),
                     border_radius: BorderRadius::all(Val::Px(10.0)),
                     ..default()
                 },
@@ -154,7 +168,7 @@ fn build_menu(mut commands: Commands) {
                             Node {
                                 justify_content: JustifyContent::SpaceBetween,
                                 align_items: AlignItems::Center,
-                                padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
                                 border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
@@ -351,6 +365,15 @@ fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window) -> Opti
         Item::PadLook => s.pad_look = stepped(s.pad_look, 0.1, 0.1, 3.0),
         Item::InvertY => s.invert_y = !s.invert_y,
         Item::Fov => s.fov = stepped(s.fov, 5.0, 50.0, 110.0),
+        Item::Clouds => s.clouds = !s.clouds,
+        Item::Bloom => {
+            s.bloom = s.bloom.step(if change == 0 { 1 } else { change.signum() }, wrap);
+            s.bloom_saved = true;
+        }
+        Item::Ssao => {
+            s.ssao = s.ssao.step(if change == 0 { 1 } else { change.signum() }, wrap);
+            s.ssao_saved = true;
+        }
         Item::Shadows => {
             s.shadows = s.shadows.step(if change == 0 { 1 } else { change.signum() }, wrap);
             s.shadows_saved = true;

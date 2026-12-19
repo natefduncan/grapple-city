@@ -114,8 +114,8 @@ zips up to a wall and saves a screenshot.
 
 Esc (or Options on a controller) opens the menu. The game is multiplayer, so it doesn't
 stop time: the world keeps going while you're in it, and Pip just stands there. It has
-mouse sensitivity, controller look speed, invert look, field of view, shadow quality and
-fullscreen, plus
+mouse sensitivity, controller look speed, invert look, field of view, shadow quality,
+ambient occlusion, bloom, clouds and fullscreen, plus
 Resume and Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
 Cross to pick, Esc or Circle to go back; or point and click. Settings are saved to
 `settings.txt` in the folder you run the game from. The controls list and the stats line
@@ -156,6 +156,21 @@ the default) or **High** (4096 px, four cascades, 260 m). On a software renderer
 start off. The city is normally drawn unlit with its lighting baked in, which can't
 receive shadows, so with shadows on its materials switch to lit and the sun and ambient
 light are rebalanced to look the same (see `src/shadows.rs`).
+
+## Ambient occlusion, bloom and clouds
+
+All three are in the pause menu (see `src/graphics.rs` and `src/clouds.rs`):
+
+- **Ambient occlusion (SSAO)**, Off / Low / Medium (default) / High: soft darkening in
+  creases and corners (under awnings, along curbs, where walls meet the ground). It only
+  shows on lit surfaces, so while it's on the city is drawn lit, as with shadows.
+- **Bloom**, Off / Low (default) / Medium / High: bright things glow, such as the sky,
+  car headlights and tail lights, and taxi signs. The camera renders in HDR only while
+  it's on.
+- **Clouds**, On / Off: low-poly cloud meshes drifting above the tallest towers. Up close
+  a cloud fades away, so swinging into one doesn't white out the screen.
+
+SSAO and bloom start off on a software renderer.
 
 ## Player model
 

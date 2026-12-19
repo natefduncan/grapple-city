@@ -44,6 +44,8 @@ mod pad;
 mod pedestrians;
 mod settings;
 mod shadows;
+mod graphics;
+mod clouds;
 mod sky;
 mod sound;
 mod streets;
@@ -144,6 +146,8 @@ fn main() {
             menu::MenuPlugin,
             shadows::ShadowsPlugin,
             zip::ZipPlugin,
+            graphics::GraphicsPlugin,
+            clouds::CloudsPlugin,
             sound::SoundPlugin,
         ))
         .init_resource::<Grapple>()

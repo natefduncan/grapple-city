@@ -5,6 +5,9 @@ use bevy::prelude::*;
 
 use crate::shadows::ShadowQuality;
 
+/// Off / Low / Medium / High, for the graphics settings (the same scale as shadows).
+pub type Level = ShadowQuality;
+
 const FILE: &str = "settings.txt";
 
 #[derive(Resource, Clone, PartialEq, Debug)]
@@ -22,6 +25,16 @@ pub struct Settings {
     /// Whether the settings file chose the shadow quality (if not, software renderers
     /// start with shadows off). Not saved itself.
     pub shadows_saved: bool,
+    /// Screen-space ambient occlusion: soft shadowing in creases and corners.
+    pub ssao: Level,
+    /// A soft glow round bright things.
+    pub bloom: Level,
+    /// Cloud meshes in the sky.
+    pub clouds: bool,
+    /// Whether the settings file chose SSAO and bloom (if not, software renderers start
+    /// with them off). Not saved themselves.
+    pub ssao_saved: bool,
+    pub bloom_saved: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +46,11 @@ impl Default for Settings {
             fov: 70.0,
             shadows: ShadowQuality::default(),
             shadows_saved: false,
+            ssao: Level::Medium,
+            bloom: Level::Low,
+            clouds: true,
+            ssao_saved: false,
+            bloom_saved: false,
         }
     }
 }
@@ -59,6 +77,19 @@ impl Settings {
                 "pad_look" => self.pad_look = num.map_or(self.pad_look, |v| v.clamp(0.1, 5.0)),
                 "invert_y" => self.invert_y = value == "true",
                 "fov" => self.fov = num.map_or(self.fov, |v| v.clamp(40.0, 120.0)),
+                "ssao" => {
+                    if let Some(q) = Level::from_name(value) {
+                        self.ssao = q;
+                        self.ssao_saved = true;
+                    }
+                }
+                "bloom" => {
+                    if let Some(q) = Level::from_name(value) {
+                        self.bloom = q;
+                        self.bloom_saved = true;
+                    }
+                }
+                "clouds" => self.clouds = value != "false",
                 "shadows" => {
                     if let Some(q) = ShadowQuality::from_name(value) {
                         self.shadows = q;
@@ -72,12 +103,15 @@ impl Settings {
 
     fn to_text(&self) -> String {
         format!(
-            "mouse_sens = {}\npad_look = {}\ninvert_y = {}\nfov = {}\nshadows = {}\n",
+            "mouse_sens = {}\npad_look = {}\ninvert_y = {}\nfov = {}\nshadows = {}\nssao = {}\nbloom = {}\nclouds = {}\n",
             self.mouse_sens,
             self.pad_look,
             self.invert_y,
             self.fov,
-            self.shadows.name()
+            self.shadows.name(),
+            self.ssao.name(),
+            self.bloom.name(),
+            self.clouds
         )
     }
 }
@@ -112,6 +146,11 @@ mod tests {
             fov: 85.0,
             shadows: ShadowQuality::High,
             shadows_saved: true,
+            ssao: Level::High,
+            bloom: Level::Off,
+            clouds: false,
+            ssao_saved: true,
+            bloom_saved: true,
         };
         let mut back = Settings::default();
         back.parse(&format!("# a comment\nnonsense\nfov = banana\n{}", s.to_text()));
