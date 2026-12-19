@@ -75,13 +75,16 @@ pub struct Plane {
 
 #[derive(Resource)]
 pub(crate) struct PlaneAssets {
-    cube: Handle<Mesh>,
-    body: Handle<StandardMaterial>,
+    /// assets/planes/plane.glb, made in art/police.blend.
+    scene: Handle<WorldAsset>,
     trim: [Handle<StandardMaterial>; 3],
-    glass: Handle<StandardMaterial>,
     red: Handle<StandardMaterial>,
     green: Handle<StandardMaterial>,
 }
+
+/// On a plane model: the trim colour to paint it once it has spawned.
+#[derive(Component)]
+struct Paint(Handle<StandardMaterial>);
 
 /// The host: planes due to come in, as seconds to wait.
 #[derive(Resource, Default)]
@@ -93,6 +96,7 @@ impl Plugin for PlanesPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Due(vec![0.5, 3.0]))
             .add_systems(Startup, setup_planes)
+            .add_observer(paint_planes)
             .add_systems(
                 Update,
                 (mirror_planes, gone_planes, spawn_due, fly_planes, send_planes)
@@ -107,25 +111,21 @@ impl Plugin for PlanesPlugin {
     }
 }
 
-fn setup_planes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let mut mat = |c: Color| materials.add(StandardMaterial { base_color: c, perceptual_roughness: 0.6, ..default() });
-    let body = mat(Color::srgb(0.92, 0.92, 0.9));
+fn setup_planes(mut commands: Commands, assets_server: Res<AssetServer>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let mut mat = |c: Color| materials.add(StandardMaterial { base_color: c, perceptual_roughness: 0.45, ..default() });
     let trim = [Color::srgb(0.8, 0.15, 0.12), Color::srgb(0.12, 0.3, 0.7), Color::srgb(0.95, 0.65, 0.1)].map(&mut mat);
-    let glass = mat(Color::srgb(0.08, 0.1, 0.14));
     let light = |c: LinearRgba, materials: &mut Assets<StandardMaterial>| {
         materials.add(StandardMaterial { base_color: Color::BLACK, emissive: c * 3000.0, ..default() })
     };
     commands.insert_resource(PlaneAssets {
-        cube: meshes.add(Cuboid::from_length(1.0)),
-        body,
+        scene: assets_server.load(GltfAssetLabel::Scene(0).from_asset("planes/plane.glb")),
         trim,
-        glass,
         red: light(LinearRgba::rgb(1.0, 0.05, 0.02), &mut materials),
         green: light(LinearRgba::rgb(0.05, 1.0, 0.1), &mut materials),
     });
 }
 
-/// Builds a plane out of boxes. Its id picks the colour of its trim.
+/// Brings in a plane. Its id picks the colour of its trim.
 fn spawn_plane(commands: &mut Commands, assets: &PlaneAssets, id: u16, at: Vec3, heading: f32) -> Entity {
     let dir = Vec3::new(heading.cos(), 0.0, heading.sin());
     let mut g = Grabbable::new(MASS, 6.5);
@@ -147,28 +147,32 @@ fn spawn_plane(commands: &mut Commands, assets: &PlaneAssets, id: u16, at: Vec3,
 /// Dresses `parent` as a plane (facing -Z); `paint` picks the colour of its trim.
 pub(crate) fn plane_visual(commands: &mut Commands, assets: &PlaneAssets, parent: Entity, paint: u8) {
     let trim = assets.trim[paint as usize % 3].clone();
-    let part = |b: &mut ChildSpawnerCommands, mat: &Handle<StandardMaterial>, at: Vec3, size: Vec3| {
-        b.spawn((Mesh3d(assets.cube.clone()), MeshMaterial3d(mat.clone()), Transform::from_translation(at).with_scale(size)));
+    commands.entity(parent).with_children(|b| {
+        b.spawn((WorldAssetRoot(assets.scene.clone()), Transform::default(), Paint(trim)));
+    });
+}
+
+/// Paints each plane's trim once its model has spawned, and lights its wingtips.
+fn paint_planes(
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
+    paints: Query<&Paint>,
+    assets: Res<PlaneAssets>,
+    children: Query<&Children>,
+    mut meshes: Query<(&mut MeshMaterial3d<StandardMaterial>, &bevy::gltf::GltfMaterialName)>,
+) {
+    let Ok(paint) = paints.get(ready.entity) else {
+        return;
     };
-    commands
-        .entity(parent)
-        .with_children(|b| {
-            // The body first: debris takes the first part's colour for sparks.
-            part(b, &assets.body, Vec3::ZERO, Vec3::new(1.8, 2.0, 12.0));
-            part(b, &assets.body, Vec3::new(0.0, -0.1, -6.6), Vec3::new(1.3, 1.4, 1.4));
-            part(b, &assets.glass, Vec3::new(0.0, 0.75, -4.6), Vec3::new(1.5, 0.6, 1.8));
-            part(b, &trim, Vec3::new(0.0, 0.05, 0.0), Vec3::new(1.85, 0.35, 11.0));
-            // Wings, tail.
-            part(b, &assets.body, Vec3::new(0.0, -0.2, -0.5), Vec3::new(16.0, 0.25, 2.6));
-            part(b, &trim, Vec3::new(0.0, 2.1, 5.4), Vec3::new(0.25, 2.8, 2.2));
-            part(b, &assets.body, Vec3::new(0.0, 0.6, 5.7), Vec3::new(6.0, 0.2, 1.5));
-            // Engines under the wings, and the lights on their tips.
-            for side in [-1.0, 1.0] {
-                part(b, &trim, Vec3::new(3.6 * side, -0.85, -1.0), Vec3::new(0.9, 0.9, 2.4));
-                let light = if side < 0.0 { &assets.red } else { &assets.green };
-                part(b, light, Vec3::new(8.05 * side, -0.2, -0.5), Vec3::splat(0.3));
+    for e in children.iter_descendants(ready.entity) {
+        if let Ok((mut mat, name)) = meshes.get_mut(e) {
+            match name.0.as_str() {
+                "Trim" => mat.0 = paint.0.clone(),
+                "NavRed" => mat.0 = assets.red.clone(),
+                "NavGreen" => mat.0 = assets.green.clone(),
+                _ => {}
             }
-        });
+        }
+    }
 }
 
 /// A point to make for, somewhere over the city.

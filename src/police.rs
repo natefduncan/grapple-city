@@ -11,14 +11,14 @@
 //!
 //! Cops find their way along the streets (intersection to intersection) until they can
 //! see you, then stop and fire. They can be hooked, run over, blown up, or knocked
-//! flying (they don't survive a hard landing). The cop and the helicopter are made here
-//! out of boxes, with a simple walk.
+//! flying (they don't survive a hard landing). The cops are tigers and the helicopter a
+//! proper chopper (assets/police/*.glb, made in art/police.blend): Run, Aim, Fire, Flail.
 //!
 //! The police are each player's own: your cops chase you, in your game. Other players
 //! see them (they travel in your player state, see net.rs: `CopInfo`) and their rockets
 //! (fired like yours), and their explosions reach your cops like everything else.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use bevy::{asset::RenderAssetUsages, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
 use rand::Rng;
@@ -111,7 +111,8 @@ pub struct PoliceOut(pub Vec<CopInfo>);
 pub(crate) struct Cop {
     id: u8,
     reload: f32,
-    phase: f32,
+    /// Seconds left of the recoil after a shot.
+    fired: f32,
     waypoint: Option<IVec2>,
     /// Knocked off their feet (by a rope or a blast): no running until they land.
     flying: bool,
@@ -127,30 +128,44 @@ pub(crate) struct Heli {
     yaw: f32,
 }
 
+/// A spinning part of the helicopter: about its own up axis, this fast.
 #[derive(Component)]
-struct Limb {
-    side: f32,
-    arm: bool,
-}
-
-#[derive(Component)]
-struct Rotor(Vec3, f32);
+struct Rotor(f32);
 
 #[derive(Component)]
 struct Siren(bool);
 
+/// On a helicopter model: find its rotors and sirens once it has spawned.
+#[derive(Component)]
+struct HeliModel;
+
+/// The tiger's clips, in `PoliceAssets::nodes` order.
+const CLIPS: [&str; 4] = ["Run", "Aim", "Fire", "Flail"];
+const RUN: usize = 0;
+const AIM: usize = 1;
+const FIRE: usize = 2;
+const FLAIL: usize = 3;
+/// How long the Fire clip plays (14 frames at 30 fps).
+const FIRE_FOR: f32 = 0.47;
+
+/// The tiger cop and the helicopter: assets/police/*.glb, made in art/police.blend.
 #[derive(Resource)]
 struct PoliceAssets {
-    cube: Handle<Mesh>,
-    navy: Handle<StandardMaterial>,
-    black: Handle<StandardMaterial>,
-    gold: Handle<StandardMaterial>,
-    skins: [Handle<StandardMaterial>; 3],
-    olive: Handle<StandardMaterial>,
-    white: Handle<StandardMaterial>,
-    glass: Handle<StandardMaterial>,
+    tiger_gltf: Handle<bevy::gltf::Gltf>,
+    tiger: Handle<WorldAsset>,
+    heli: Handle<WorldAsset>,
+    graph: Option<Handle<AnimationGraph>>,
+    nodes: Vec<AnimationNodeIndex>,
     red: Handle<StandardMaterial>,
     blue: Handle<StandardMaterial>,
+}
+
+/// On a tiger's animation player: whose it is (a Cop, or another player's Puppet) and
+/// which clip it's playing.
+#[derive(Component)]
+struct CopAnim {
+    owner: Entity,
+    playing: Option<usize>,
 }
 
 #[derive(Component)]
@@ -179,6 +194,8 @@ impl Plugin for PolicePlugin {
             .init_resource::<Blame>()
             .init_resource::<BannerState>()
             .add_systems(Startup, (setup_police, setup_hud))
+            .add_observer(rig_heli)
+            .add_systems(Update, (build_graph, attach_anims).chain().before(animate_cops))
             .add_systems(
                 Update,
                 (watch_crimes, dispatch, run_cops, fly_heli, publish).chain().after(crate::traffic::drive_cars).before(crate::simulate),
@@ -189,66 +206,117 @@ impl Plugin for PolicePlugin {
     }
 }
 
-fn setup_police(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let mut mat = |c: Color| materials.add(StandardMaterial { base_color: c, perceptual_roughness: 0.8, ..default() });
-    let (navy, black, gold) = (mat(Color::srgb(0.08, 0.12, 0.3)), mat(Color::srgb(0.05, 0.05, 0.06)), mat(Color::srgb(0.95, 0.75, 0.2)));
-    let skins = [Color::srgb(0.95, 0.78, 0.62), Color::srgb(0.7, 0.5, 0.35), Color::srgb(0.42, 0.28, 0.18)].map(&mut mat);
-    let (olive, white, glass) = (mat(Color::srgb(0.3, 0.36, 0.2)), mat(Color::srgb(0.92, 0.92, 0.94)), mat(Color::srgb(0.1, 0.14, 0.2)));
+fn setup_police(mut commands: Commands, assets_server: Res<AssetServer>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let light = |c: LinearRgba, materials: &mut Assets<StandardMaterial>| {
         materials.add(StandardMaterial { base_color: Color::BLACK, emissive: c * 4000.0, ..default() })
     };
     let red = light(LinearRgba::rgb(1.0, 0.05, 0.05), &mut materials);
     let blue = light(LinearRgba::rgb(0.1, 0.2, 1.0), &mut materials);
-    commands.insert_resource(PoliceAssets { cube: meshes.add(Cuboid::from_length(1.0)), navy, black, gold, skins, olive, white, glass, red, blue });
+    commands.insert_resource(PoliceAssets {
+        tiger_gltf: assets_server.load("police/tiger.glb"),
+        tiger: assets_server.load(GltfAssetLabel::Scene(0).from_asset("police/tiger.glb")),
+        heli: assets_server.load(GltfAssetLabel::Scene(0).from_asset("police/heli.glb")),
+        graph: None,
+        nodes: Vec::new(),
+        red,
+        blue,
+    });
 }
 
-fn part(b: &mut ChildSpawnerCommands, a: &PoliceAssets, mat: &Handle<StandardMaterial>, at: Vec3, size: Vec3) {
-    b.spawn((Mesh3d(a.cube.clone()), MeshMaterial3d(mat.clone()), Transform::from_translation(at).with_scale(size)));
-}
-
-/// A cop: navy uniform and cap, a bazooka on the shoulder. Feet at the origin, facing -Z.
+/// A cop: a tiger in a navy uniform and cap, a bazooka on the shoulder. Feet at the
+/// origin, facing -Z. `look` sizes them a little bigger or smaller.
 fn cop_visual(commands: &mut Commands, a: &PoliceAssets, parent: Entity, look: u8) {
-    let skin = a.skins[look as usize % 3].clone();
+    let scale = 0.95 + (look % 5) as f32 * 0.03;
     commands.entity(parent).with_children(|b| {
-        // The body first: debris takes the first part's colour.
-        part(b, a, &a.navy, Vec3::new(0.0, 1.25, 0.0), Vec3::new(0.5, 0.6, 0.3));
-        part(b, a, &a.black, Vec3::new(0.0, 0.97, 0.0), Vec3::new(0.52, 0.08, 0.32));
-        part(b, a, &a.gold, Vec3::new(0.12, 1.4, -0.16), Vec3::new(0.08, 0.09, 0.02));
-        part(b, a, &skin, Vec3::new(0.0, 1.72, 0.0), Vec3::new(0.28, 0.3, 0.28));
-        part(b, a, &a.navy, Vec3::new(0.0, 1.9, 0.0), Vec3::new(0.32, 0.1, 0.32));
-        part(b, a, &a.black, Vec3::new(0.0, 1.86, -0.2), Vec3::new(0.32, 0.03, 0.12));
-        part(b, a, &a.olive, Vec3::new(0.24, 1.6, 0.05), Vec3::new(0.16, 0.16, 1.1));
-        for side in [-1.0, 1.0] {
-            b.spawn((Limb { side, arm: false }, Transform::from_xyz(0.13 * side, 0.95, 0.0), Visibility::default()))
-                .with_children(|l| part(l, a, &a.navy, Vec3::new(0.0, -0.45, 0.0), Vec3::new(0.18, 0.9, 0.2)));
-            b.spawn((Limb { side, arm: true }, Transform::from_xyz(0.32 * side, 1.5, 0.0), Visibility::default()))
-                .with_children(|l| part(l, a, &a.navy, Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.14, 0.6, 0.16)));
-        }
+        b.spawn((WorldAssetRoot(a.tiger.clone()), Transform::from_scale(Vec3::splat(scale))));
     });
 }
 
 /// The helicopter: navy and white, spinning rotors, flashing lights. Facing -Z.
 fn heli_visual(commands: &mut Commands, a: &PoliceAssets, parent: Entity) {
     commands.entity(parent).with_children(|b| {
-        part(b, a, &a.navy, Vec3::ZERO, Vec3::new(2.2, 2.0, 4.0));
-        part(b, a, &a.white, Vec3::new(0.0, -0.2, 0.0), Vec3::new(2.25, 0.45, 4.05));
-        part(b, a, &a.glass, Vec3::new(0.0, 0.2, -2.1), Vec3::new(2.0, 1.3, 1.2));
-        part(b, a, &a.navy, Vec3::new(0.0, 0.4, 4.4), Vec3::new(0.5, 0.5, 5.0));
-        part(b, a, &a.white, Vec3::new(0.0, 1.0, 6.8), Vec3::new(0.15, 1.4, 0.9));
-        for side in [-1.0, 1.0] {
-            part(b, a, &a.black, Vec3::new(1.0 * side, -1.45, 0.0), Vec3::new(0.12, 0.12, 4.0));
-            part(b, a, &a.black, Vec3::new(0.9 * side, -1.2, -0.9), Vec3::new(0.08, 0.5, 0.08));
-            part(b, a, &a.black, Vec3::new(0.9 * side, -1.2, 0.9), Vec3::new(0.08, 0.5, 0.08));
-            let (mat, on) = if side < 0.0 { (&a.red, true) } else { (&a.blue, false) };
-            b.spawn((Siren(on), Mesh3d(a.cube.clone()), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.6 * side, 1.05, -1.0).with_scale(Vec3::splat(0.3))));
-        }
-        b.spawn((Rotor(Vec3::Y, 22.0), Transform::from_xyz(0.0, 1.3, 0.0), Visibility::default())).with_children(|r| {
-            part(r, a, &a.black, Vec3::ZERO, Vec3::new(10.0, 0.06, 0.35));
-            part(r, a, &a.black, Vec3::ZERO, Vec3::new(0.35, 0.06, 10.0));
-        });
-        b.spawn((Rotor(Vec3::X, 30.0), Transform::from_xyz(0.3, 1.0, 6.8), Visibility::default()))
-            .with_children(|r| part(r, a, &a.black, Vec3::ZERO, Vec3::new(0.06, 1.6, 0.2)));
+        b.spawn((WorldAssetRoot(a.heli.clone()), Transform::default(), HeliModel));
     });
+}
+
+/// Once the helicopter's model has spawned: spin its rotors, light its sirens.
+fn rig_heli(
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
+    mut commands: Commands,
+    models: Query<(), With<HeliModel>>,
+    assets: Res<PoliceAssets>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    mut meshes: Query<&mut MeshMaterial3d<StandardMaterial>>,
+) {
+    if models.get(ready.entity).is_err() {
+        return;
+    }
+    for e in children.iter_descendants(ready.entity) {
+        let Ok(name) = names.get(e) else {
+            continue;
+        };
+        match name.as_str() {
+            "MainRotor" => {
+                commands.entity(e).insert(Rotor(22.0));
+            }
+            "TailRotor" => {
+                commands.entity(e).insert(Rotor(30.0));
+            }
+            "SirenRed" | "SirenBlue" => {
+                let red = name.as_str() == "SirenRed";
+                commands.entity(e).insert(Siren(red));
+                for m in children.iter_descendants(e) {
+                    if let Ok(mut mat) = meshes.get_mut(m) {
+                        mat.0 = if red { assets.red.clone() } else { assets.blue.clone() };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Once the tiger's model has loaded, build its animation graph.
+fn build_graph(mut assets: ResMut<PoliceAssets>, gltfs: Res<Assets<bevy::gltf::Gltf>>, mut graphs: ResMut<Assets<AnimationGraph>>) {
+    if assets.graph.is_some() {
+        return;
+    }
+    let Some(gltf) = gltfs.get(&assets.tiger_gltf) else {
+        return;
+    };
+    let clips: Option<Vec<_>> = CLIPS.iter().map(|c| gltf.named_animations.get(*c).cloned()).collect();
+    let Some(clips) = clips else {
+        warn!("police: tiger.glb is missing some of {CLIPS:?}");
+        assets.graph = Some(Handle::default());
+        return;
+    };
+    let (graph, nodes) = AnimationGraph::from_clips(clips);
+    assets.graph = Some(graphs.add(graph));
+    assets.nodes = nodes;
+}
+
+/// Give each tiger's animation player the graph.
+fn attach_anims(
+    mut commands: Commands,
+    assets: Res<PoliceAssets>,
+    players: Query<Entity, (With<AnimationPlayer>, Without<CopAnim>)>,
+    parents: Query<&ChildOf>,
+    owners: Query<(), Or<(With<Cop>, With<Puppet>)>>,
+) {
+    let Some(graph) = assets.graph.clone().filter(|_| !assets.nodes.is_empty()) else {
+        return;
+    };
+    for e in &players {
+        let Some(owner) = parents.iter_ancestors(e).find(|a| owners.contains(*a)) else {
+            continue;
+        };
+        commands.entity(e).insert((
+            AnimationGraphHandle(graph.clone()),
+            AnimationTransitions::new(),
+            CopAnim { owner, playing: None },
+        ));
+    }
 }
 
 /// Crimes since we last looked.
@@ -370,7 +438,7 @@ fn dispatch(
     g.vel = Vec3::ZERO;
     let e = commands
         .spawn((
-            Cop { id, reload: rng.random_range(2.0..4.0), phase: 0.0, waypoint: None, flying: false, aiming: false, yaw: 0.0 },
+            Cop { id, reload: rng.random_range(2.0..4.0), fired: 0.0, waypoint: None, flying: false, aiming: false, yaw: 0.0 },
             g,
             MapDot { color: Color::srgb(0.3, 0.45, 1.0), size: 6.0 },
             Transform::from_translation(at.with_y(ground_height(at))),
@@ -425,6 +493,7 @@ fn run_cops(
                 cop.reload -= dt;
                 if cop.reload <= 0.0 {
                     cop.reload = reload * rng.random_range(0.8..1.2);
+                    cop.fired = FIRE_FOR;
                     let face = Vec3::new(-cop.yaw.sin(), 0.0, -cop.yaw.cos());
                     let from = pos + Vec3::Y * 1.6 + face * 0.9;
                     // Lead you a little, and miss a little.
@@ -702,37 +771,56 @@ fn watch_deaths(
     *was_dead = dead;
 }
 
-/// Walking and aiming; rotors and sirens.
+/// Tigers: run along the streets, stand and aim, kick back with each shot, flail when
+/// knocked flying. And the helicopter's rotors and sirens.
+#[allow(clippy::too_many_arguments)]
 fn animate_cops(
     time: Res<Time>,
-    mut cops: Query<(&mut Cop, &Grabbable, &Children)>,
-    mut limbs: Query<(&Limb, &mut Transform), Without<Rotor>>,
-    mut rotors: Query<(&Rotor, &mut Transform), Without<Limb>>,
+    assets: Res<PoliceAssets>,
+    mut cops: Query<(&mut Cop, &Grabbable)>,
+    puppets: Query<&Puppet>,
+    mut players: Query<(&mut CopAnim, &mut AnimationPlayer, &mut AnimationTransitions)>,
+    mut rotors: Query<(&Rotor, &mut Transform)>,
     mut sirens: Query<(&Siren, &mut Visibility)>,
 ) {
     let dt = time.delta_secs();
     let t = time.elapsed_secs();
-    for (mut cop, g, children) in &mut cops {
-        let speed = g.vel.with_y(0.0).length();
-        cop.phase += dt * speed * 1.6;
-        let swing = cop.phase.sin() * (speed / COP_SPEED).min(1.0) * 0.8;
-        for c in children.iter() {
-            if let Ok((limb, mut tf)) = limbs.get_mut(c) {
-                let angle = if limb.arm && limb.side > 0.0 && cop.aiming {
-                    -1.5 // the arm up to the bazooka
-                } else if limb.arm {
-                    -swing * limb.side * 0.7
-                } else if cop.flying {
-                    0.6 * limb.side
-                } else {
-                    swing * limb.side
-                };
-                tf.rotation = Quat::from_rotation_x(angle);
+    for (mut anim, mut player, mut transitions) in &mut players {
+        let (clip, speed) = if let Ok((mut cop, g)) = cops.get_mut(anim.owner) {
+            let fired = cop.fired > 0.0;
+            cop.fired = (cop.fired - dt).max(0.0);
+            let moving = g.vel.with_y(0.0).length();
+            if cop.flying {
+                (FLAIL, 1.0)
+            } else if fired {
+                (FIRE, 1.0)
+            } else if cop.aiming || moving < 0.5 {
+                (AIM, 1.0)
+            } else {
+                (RUN, (moving / COP_SPEED).clamp(0.4, 1.3))
             }
+        } else if let Ok(p) = puppets.get(anim.owner) {
+            if p.speed > 0.5 { (RUN, (p.speed / COP_SPEED).clamp(0.4, 1.3)) } else { (AIM, 1.0) }
+        } else {
+            continue;
+        };
+        let Some(&node) = assets.nodes.get(clip) else {
+            continue;
+        };
+        if anim.playing != Some(clip) {
+            let fade = if clip == FIRE { Duration::from_millis(40) } else { Duration::from_millis(160) };
+            let active = transitions.play(&mut player, node, fade);
+            if clip != FIRE {
+                active.repeat();
+            }
+            anim.playing = Some(clip);
+        }
+        if let Some(active) = player.animation_mut(node) {
+            active.set_speed(speed);
         }
     }
     for (r, mut tf) in &mut rotors {
-        tf.rotation *= Quat::from_axis_angle(r.0, r.1 * dt);
+        tf.rotation *= Quat::from_rotation_y(r.0 * dt);
     }
     let blink = (t * 4.0) as i32 % 2 == 0;
     for (s, mut v) in &mut sirens {
@@ -743,11 +831,13 @@ fn animate_cops(
 /// Other players' police: drawn where they say.
 fn remote_police(
     mut commands: Commands,
+    time: Res<Time>,
     assets: Res<PoliceAssets>,
     remotes: Query<(Entity, &RemotePlayer)>,
-    mut puppets: Query<&mut Transform, With<Puppet>>,
+    mut puppets: Query<(&mut Puppet, &mut Transform)>,
     mut shown: Local<HashMap<(Entity, u8), Entity>>,
 ) {
+    let dt = time.delta_secs().max(1e-4);
     let mut seen = std::collections::HashSet::new();
     for (re, r) in &remotes {
         for c in &r.police {
@@ -755,12 +845,15 @@ fn remote_police(
             seen.insert(key);
             let rot = Quat::from_rotation_y(c.yaw);
             match shown.get(&key).and_then(|&e| puppets.get_mut(e).ok()) {
-                Some(mut tf) => {
-                    tf.translation = tf.translation.lerp(c.pos, 0.3);
+                Some((mut p, mut tf)) => {
+                    let next = tf.translation.lerp(c.pos, 0.3);
+                    let v = (next - tf.translation).with_y(0.0).length() / dt;
+                    p.speed += (v - p.speed) * (6.0 * dt).min(1.0);
+                    tf.translation = next;
                     tf.rotation = tf.rotation.slerp(rot, 0.3);
                 }
                 None => {
-                    let e = commands.spawn((Puppet, Transform::from_translation(c.pos).with_rotation(rot), Visibility::default())).id();
+                    let e = commands.spawn((Puppet { speed: 0.0 }, Transform::from_translation(c.pos).with_rotation(rot), Visibility::default())).id();
                     if c.kind == 1 {
                         heli_visual(&mut commands, &assets, e);
                     } else {
@@ -780,8 +873,11 @@ fn remote_police(
     });
 }
 
+/// Another player's cop or helicopter, and how fast it's going (for the run cycle).
 #[derive(Component)]
-struct Puppet;
+struct Puppet {
+    speed: f32,
+}
 
 /// A five-pointed star, white on clear, for the HUD (tinted per star).
 fn star_image() -> Image {
@@ -932,11 +1028,21 @@ pub fn debug_police(
         1 if t > 8.0 && stage.1 == 0.0 => {
             // Bring them close, round the nearest intersections.
             let here = node_near(ptf.translation);
+            let ahead = Vec3::new(-rig.yaw.sin(), 0.0, -rig.yaw.cos());
             for (i, mut tf) in cops.iter_mut().enumerate() {
                 let n = here + [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y][i % 4];
                 tf.translation = intersection(n) + Vec3::new(i as f32, 0.0, 0.0);
+                if i == 0 {
+                    // One right in front of the camera, for a close look.
+                    let at = ptf.translation + ahead * 9.0;
+                    tf.translation = at.with_y(ground_height(at));
+                }
             }
             stage.1 = 1.0;
+        }
+        1 if t > 9.8 && stage.1 == 1.0 => {
+            shot(&mut commands, "tiger");
+            stage.1 = 2.0;
         }
         1 if t > 14.0 => {
             stage.1 = 0.0;
