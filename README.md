@@ -117,7 +117,9 @@ mouse sensitivity, controller look speed, invert look, field of view, shadow qua
 fullscreen, plus
 Resume and Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
 Cross to pick, Esc or Circle to go back; or point and click. Settings are saved to
-`settings.txt` in the folder you run the game from.
+`settings.txt` in the folder you run the game from. The controls list and the stats line
+(speed, tricks, mayhem counts, fps) only show while the menu is open; trick names and
+lost limbs still pop up during play.
 
 ### Air tricks
 

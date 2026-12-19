@@ -156,6 +156,7 @@ fn main() {
                 update_camera,
                 update_visuals,
                 update_hud,
+                update_help,
             )
                 .chain(),
         )
@@ -590,6 +591,18 @@ struct Crosshair;
 #[derive(Component)]
 struct SpeedText;
 
+/// The controls list, shown with the pause menu (or a one-line hint before the mouse is
+/// captured).
+#[derive(Component)]
+struct HelpText;
+
+const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
+     RMB: reel in | V / mouse back: web zip | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
+     Controller: L stick move | R stick look | R2 grapple | L2 web zip | Circle reel | X jump | L1/L3 sprint | \
+     R1 bazooka | Triangle respawn | Options menu\n\
+     Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";
+const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
+
 #[derive(Resource, Default)]
 enum Grapple {
     #[default]
@@ -974,13 +987,8 @@ fn setup_hud(mut commands: Commands, target: Res<SceneTarget>) {
         BackgroundColor(Color::WHITE),
     ));
     commands.spawn((
-        Text::new(
-            "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-             RMB: reel in | V / mouse back: web zip | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
-             Controller: L stick move | R stick look | R2 grapple | L2 web zip | Circle reel | X jump | L1/L3 sprint | \
-             R1 bazooka | Triangle respawn | Options menu\n\
-             Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister",
-        ),
+        HelpText,
+        Text::new(HINT),
         TextFont {
             font_size: FontSize::Px(14.0),
             ..default()
@@ -1614,7 +1622,8 @@ fn update_hud(
     tricks: Res<tricks::TrickState>,
     diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut crosshair: Single<&mut BackgroundColor, With<Crosshair>>,
-    mut text: Single<&mut Text, With<SpeedText>>,
+    mut text: Single<&mut Text, (With<SpeedText>, Without<HelpText>)>,
+    menu: Res<menu::Menu>,
 ) {
     crosshair.0 = if aim.0.is_some() {
         Color::srgb(0.3, 1.0, 0.4)
@@ -1642,7 +1651,11 @@ fn update_hud(
         Some(net) => format!("players: {}", net.peer_count() + 1),
         None => "offline".into(),
     };
-    let mut hud = format!(
+    // The stats line only shows with the pause menu; trick and injury news always do.
+    let mut hud = if !menu.open {
+        String::new()
+    } else {
+        format!(
         "{:>3.0} m/s  |  {}  |  tricks: {}  |  knocked down: {}  |  splattered: {}  |  cars wrecked: {}  |  deaths: {}  |  {}  |  {:.0} fps",
         player.vel.length(),
         state,
@@ -1653,12 +1666,37 @@ fn update_hud(
         mayhem.deaths,
         online,
         fps
-    );
+        )
+    };
     if let Some(status) = injuries.describe() {
         hud = format!("{status}\n{hud}");
     }
     if let Some((name, _)) = tricks.banner {
         hud = format!("*** {name} ***\n{hud}");
     }
-    text.0 = hud;
+    text.0 = hud.trim_end().to_string();
+}
+
+/// The controls list shows with the pause menu. Otherwise just a hint, until the mouse is
+/// captured or a controller is plugged in.
+fn update_help(
+    menu: Res<menu::Menu>,
+    look: Res<MouseLook>,
+    gamepads: Query<(), With<Gamepad>>,
+    help: Single<(&mut Text, &mut Visibility), (With<HelpText>, Without<SpeedText>)>,
+) {
+    let (mut text, mut vis) = help.into_inner();
+    let want = if menu.open {
+        Some(HELP)
+    } else if !look.captured && gamepads.is_empty() {
+        Some(HINT)
+    } else {
+        None
+    };
+    *vis = if want.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+    if let Some(want) = want {
+        if text.0 != want {
+            text.0 = want.to_string();
+        }
+    }
 }
