@@ -126,7 +126,7 @@ fn avatar_of(e: Entity, parents: &Query<&ChildOf>, avatars: &Query<(), With<PipA
 pub fn attach(
     mut commands: Commands,
     clips: Res<PipClips>,
-    players: Query<Entity, (With<AnimationPlayer>, Without<PipAnimator>)>,
+    players: Query<Entity, (With<AnimationPlayer>, Without<PipAnimator>, Without<crate::pedestrians::PedAnim>)>,
     parents: Query<&ChildOf>,
     avatars: Query<(), With<PipAvatar>>,
 ) {

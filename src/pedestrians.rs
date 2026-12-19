@@ -8,8 +8,15 @@
 //! People are fragile, though: a very hard hit (or slamming into a wall or the street),
 //! or being knocked down too many times, and they come apart. Someone new turns up
 //! elsewhere in the city to take their place.
+//!
+//! The people are animals in shirts: mice, foxes and deer (assets/animals/*.glb, made in
+//! art/animals.blend). Each model is rigid low-poly parts hung on bones, so it animates
+//! like a skeleton but can still be smashed into debris. Each species has its own Walk,
+//! and they all share a Flail (knocked flying) and Dazed (lying there seeing stars).
 
-use bevy::prelude::*;
+use std::time::Duration;
+
+use bevy::{gltf::Gltf, prelude::*};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
@@ -50,10 +57,11 @@ impl Plugin for PedestriansPlugin {
             .add_systems(Startup, spawn_pedestrians)
             .add_systems(
                 Update,
-                (walk, collide, tumble, shatter_pedestrians, animate_legs)
+                (walk, collide, tumble, shatter_pedestrians, build_graphs, attach_anims, animate)
                     .chain()
                     .after(crate::simulate),
-            );
+            )
+            .add_observer(tint_shirts);
     }
 }
 
@@ -71,21 +79,51 @@ pub struct Pedestrian {
     /// Sideways position on the sidewalk, so people don't walk in single file.
     offset: f32,
     speed: f32,
-    /// Walk-cycle phase for the legs.
-    phase: f32,
+    /// Index into SPECIES.
+    species: usize,
     hits: u8,
     /// Set when they're about to come apart: the velocity to send the pieces off with.
     doomed: Option<Vec3>,
 }
 
+/// (model file, how often it turns up, how much it's scaled up or down at random)
+const SPECIES: [(&str, f32, f32); 3] = [
+    ("animals/mouse.glb", 0.35, 0.12),
+    ("animals/fox.glb", 0.35, 0.08),
+    ("animals/deer.glb", 0.30, 0.06),
+];
+/// Clip names in each model, in AnimalModel::nodes order.
+const CLIPS: [&str; 3] = ["Walk", "Flail", "Dazed"];
+const WALK: usize = 0;
+const FLAIL: usize = 1;
+const DAZED: usize = 2;
+/// Walking speed that plays the walk cycle at its authored pace.
+const WALK_PACE: f32 = 1.4;
+const FADE: Duration = Duration::from_millis(150);
+
+/// One species: its model, and once that's loaded, its animation graph.
+struct AnimalModel {
+    gltf: Handle<Gltf>,
+    scene: Handle<WorldAsset>,
+    graph: Option<Handle<AnimationGraph>>,
+    nodes: Vec<AnimationNodeIndex>,
+}
+
 #[derive(Resource)]
 struct PedAssets {
-    body: Handle<Mesh>,
-    head: Handle<Mesh>,
-    leg: Handle<Mesh>,
+    animals: Vec<AnimalModel>,
     shirts: Vec<Handle<StandardMaterial>>,
-    pants: Vec<Handle<StandardMaterial>>,
-    skins: Vec<Handle<StandardMaterial>>,
+}
+
+/// On an animal model's root: the shirt colour to dress it in once it has spawned.
+#[derive(Component)]
+struct Shirt(Handle<StandardMaterial>);
+
+/// On each pedestrian's AnimationPlayer: whose it is and which clip it's playing.
+#[derive(Component)]
+pub(crate) struct PedAnim {
+    ped: Entity,
+    playing: Option<usize>,
 }
 
 pub enum PedState {
@@ -101,9 +139,6 @@ pub enum PedState {
         from_y: f32,
     },
 }
-
-#[derive(Component)]
-struct PedLeg(f32);
 
 impl Pedestrian {
     fn target(&self) -> Vec3 {
@@ -205,17 +240,26 @@ impl Pedestrian {
 
 fn spawn_pedestrians(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
+    assets_server: Res<AssetServer>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut rng = StdRng::seed_from_u64(7);
     let mut mats = |colors: &[Color]| -> Vec<Handle<StandardMaterial>> {
-        colors.iter().map(|&c| materials.add(c)).collect()
+        colors
+            .iter()
+            .map(|&c| materials.add(StandardMaterial { base_color: c, perceptual_roughness: 0.9, ..default() }))
+            .collect()
     };
     let assets = PedAssets {
-        body: meshes.add(Capsule3d::new(0.22, 0.5)),
-        head: meshes.add(Sphere::new(0.17)),
-        leg: meshes.add(Capsule3d::new(0.09, 0.45)),
+        animals: SPECIES
+            .iter()
+            .map(|(file, ..)| AnimalModel {
+                gltf: assets_server.load(*file),
+                scene: assets_server.load(GltfAssetLabel::Scene(0).from_asset(*file)),
+                graph: None,
+                nodes: Vec::new(),
+            })
+            .collect(),
         shirts: mats(&[
             Color::srgb(0.20, 0.45, 0.80),
             Color::srgb(0.85, 0.85, 0.82),
@@ -225,17 +269,8 @@ fn spawn_pedestrians(
             Color::srgb(0.90, 0.55, 0.15),
             Color::srgb(0.70, 0.15, 0.15),
             Color::srgb(0.45, 0.40, 0.35),
-        ]),
-        pants: mats(&[
-            Color::srgb(0.12, 0.15, 0.30),
-            Color::srgb(0.10, 0.10, 0.10),
-            Color::srgb(0.45, 0.40, 0.32),
-        ]),
-        skins: mats(&[
-            Color::srgb(0.96, 0.80, 0.66),
-            Color::srgb(0.78, 0.57, 0.40),
-            Color::srgb(0.45, 0.30, 0.20),
-            Color::srgb(0.30, 0.20, 0.14),
+            Color::srgb(0.95, 0.80, 0.20),
+            Color::srgb(0.95, 0.55, 0.65),
         ]),
     };
 
@@ -267,7 +302,7 @@ fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl 
         counter_clockwise: rng.random(),
         offset: rng.random_range(-0.6..0.6),
         speed: rng.random_range(1.1..1.8),
-        phase: rng.random_range(0.0..std::f32::consts::TAU),
+        species: pick_species(rng),
         hits: 0,
         doomed: None,
     };
@@ -284,42 +319,136 @@ fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl 
     };
     let pos = from.lerp(ped.target(), rng.random_range(0.0..1.0));
     let shirt = assets.shirts[rng.random_range(0..assets.shirts.len())].clone();
-    let pant = assets.pants[rng.random_range(0..assets.pants.len())].clone();
-    let skin = assets.skins[rng.random_range(0..assets.skins.len())].clone();
+    let (_, _, size_jitter) = SPECIES[ped.species];
+    let scale = 1.0 + rng.random_range(-size_jitter..size_jitter);
+    let scene = assets.animals[ped.species].scene.clone();
 
     commands
-        .spawn((
-            Transform::from_translation(pos),
-            Visibility::default(),
-            ped,
-        ))
+        .spawn((Transform::from_translation(pos), Visibility::default(), ped))
         .with_children(|c| {
             c.spawn((
-                Mesh3d(assets.body.clone()),
-                MeshMaterial3d(shirt),
-                Transform::from_xyz(0.0, 0.12, 0.0),
+                WorldAssetRoot(scene),
+                // Feet on the ground; the model faces +Z, the pedestrian faces -Z.
+                Transform {
+                    translation: Vec3::Y * -STAND_HEIGHT,
+                    rotation: Quat::from_rotation_y(std::f32::consts::PI),
+                    scale: Vec3::splat(scale),
+                },
+                Shirt(shirt),
             ));
-            c.spawn((
-                Mesh3d(assets.head.clone()),
-                MeshMaterial3d(skin),
-                Transform::from_xyz(0.0, 0.78, 0.0),
-            ));
-            for side in [-1.0, 1.0] {
-                // Hip pivot, so the leg swings from the top.
-                c.spawn((
-                    PedLeg(side),
-                    Transform::from_xyz(0.11 * side, -0.3, 0.0),
-                    Visibility::default(),
-                ))
-                .with_children(|leg| {
-                    leg.spawn((
-                        Mesh3d(assets.leg.clone()),
-                        MeshMaterial3d(pant.clone()),
-                        Transform::from_xyz(0.0, -0.33, 0.0),
-                    ));
-                });
-            }
         });
+}
+
+fn pick_species(rng: &mut impl Rng) -> usize {
+    let total: f32 = SPECIES.iter().map(|s| s.1).sum();
+    let mut roll = rng.random_range(0.0..total);
+    for (i, s) in SPECIES.iter().enumerate() {
+        if roll < s.1 {
+            return i;
+        }
+        roll -= s.1;
+    }
+    SPECIES.len() - 1
+}
+
+/// Dress each animal in its shirt once its model has spawned.
+fn tint_shirts(
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
+    shirts: Query<&Shirt>,
+    children: Query<&Children>,
+    mut meshes: Query<(&mut MeshMaterial3d<StandardMaterial>, &bevy::gltf::GltfMaterialName)>,
+) {
+    let Ok(shirt) = shirts.get(ready.entity) else {
+        return;
+    };
+    for e in children.iter_descendants(ready.entity) {
+        if let Ok((mut mat, name)) = meshes.get_mut(e)
+            && name.0 == "Shirt"
+        {
+            mat.0 = shirt.0.clone();
+        }
+    }
+}
+
+/// Once a species' model has loaded, build its animation graph.
+fn build_graphs(mut assets: ResMut<PedAssets>, gltfs: Res<Assets<Gltf>>, mut graphs: ResMut<Assets<AnimationGraph>>) {
+    for (i, animal) in assets.animals.iter_mut().enumerate() {
+        if animal.graph.is_some() {
+            continue;
+        }
+        let Some(gltf) = gltfs.get(&animal.gltf) else {
+            continue;
+        };
+        let clips: Option<Vec<_>> = CLIPS.iter().map(|c| gltf.named_animations.get(*c).cloned()).collect();
+        let Some(clips) = clips else {
+            warn!("pedestrians: {} is missing some of {CLIPS:?}", SPECIES[i].0);
+            animal.graph = Some(Handle::default());
+            continue;
+        };
+        let (graph, nodes) = AnimationGraph::from_clips(clips);
+        animal.graph = Some(graphs.add(graph));
+        animal.nodes = nodes;
+    }
+}
+
+/// Give each pedestrian's animation player its species' graph.
+fn attach_anims(
+    mut commands: Commands,
+    assets: Res<PedAssets>,
+    players: Query<Entity, (With<AnimationPlayer>, Without<PedAnim>, Without<crate::anim::PipAnimator>)>,
+    parents: Query<&ChildOf>,
+    peds: Query<&Pedestrian>,
+) {
+    for e in &players {
+        let Some((owner, ped)) = parents.iter_ancestors(e).find_map(|a| peds.get(a).ok().map(|p| (a, p))) else {
+            continue;
+        };
+        let animal = &assets.animals[ped.species];
+        let Some(graph) = animal.graph.clone().filter(|_| !animal.nodes.is_empty()) else {
+            continue;
+        };
+        commands.entity(e).insert((
+            AnimationGraphHandle(graph),
+            AnimationTransitions::new(),
+            PedAnim { ped: owner, playing: None },
+        ));
+    }
+}
+
+/// Walk while walking (faster for brisk walkers), flail while flying or skidding along,
+/// lie there dazed, then walk it off.
+fn animate(
+    assets: Res<PedAssets>,
+    peds: Query<&Pedestrian>,
+    mut players: Query<(&mut PedAnim, &mut AnimationPlayer, &mut AnimationTransitions)>,
+) {
+    for (mut anim, mut player, mut transitions) in &mut players {
+        let Ok(ped) = peds.get(anim.ped) else {
+            continue;
+        };
+        let (clip, speed) = match ped.state {
+            PedState::Walking => (WALK, ped.speed / WALK_PACE),
+            PedState::Knocked { landed, .. } => {
+                let skidding = Vec2::new(ped.vel.x, ped.vel.z).length() > 4.0;
+                if !landed || skidding {
+                    (FLAIL, 1.0)
+                } else {
+                    (DAZED, 1.0)
+                }
+            }
+            PedState::GettingUp { .. } => (WALK, 0.5),
+        };
+        let Some(&node) = assets.animals[ped.species].nodes.get(clip) else {
+            continue;
+        };
+        if anim.playing != Some(clip) {
+            transitions.play(&mut player, node, FADE).repeat();
+            anim.playing = Some(clip);
+        }
+        if let Some(active) = player.animation_mut(node) {
+            active.set_speed(speed);
+        }
+    }
 }
 
 /// Breaks doomed pedestrians into pieces, and brings in someone new elsewhere.
@@ -378,7 +507,6 @@ fn walk(time: Res<Time>, mut peds: Query<(&mut Pedestrian, &mut Transform)>) {
             let face = Transform::default().looking_to(dir, Vec3::Y).rotation;
             tf.rotation = tf.rotation.slerp(face, (8.0 * dt).min(1.0));
         }
-        ped.phase += ped.speed * dt * 4.5;
     }
 }
 
@@ -585,19 +713,3 @@ fn tumble(time: Res<Time>, city: Res<City>, mut peds: Query<(&mut Pedestrian, &m
     }
 }
 
-fn animate_legs(
-    peds: Query<&Pedestrian>,
-    mut legs: Query<(&PedLeg, &ChildOf, &mut Transform)>,
-) {
-    for (leg, parent, mut tf) in &mut legs {
-        let Ok(ped) = peds.get(parent.parent()) else {
-            continue;
-        };
-        let swing = match ped.state {
-            PedState::Walking => ped.phase.sin() * 0.6 * leg.0,
-            // Legs splayed while tumbling or lying.
-            _ => 0.35 * leg.0,
-        };
-        tf.rotation = Quat::from_rotation_x(swing);
-    }
-}

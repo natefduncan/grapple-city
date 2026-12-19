@@ -145,6 +145,20 @@ The rope comes out of Pip's right hand. The clips are keyframed by the
 in Blender's Text Editor to rebuild them, then export with animation mode "NLA Tracks".
 `GRAPPLE_AUTOPILOT_TEST=anims` checks idle, run, sprint and fall with screenshots.
 
+## Pedestrians
+
+The city's 600 pedestrians are animals in shirts: mice, foxes and deer, each about 500
+triangles of rigid low-poly parts hung on a small rig (no skinning, so they still smash
+into debris). Shirts get a random colour per pedestrian. Each species has its own walk
+(the mouse scurries with T-rex hands, the fox struts and swishes its tail, the deer
+prances with stiff high knees) and they share a windmilling **Flail** for when they're
+knocked flying and a **Dazed** wobble for lying on the ground.
+
+The source is `art/animals.blend`. Its text blocks rebuild everything: run
+`animal_build.py`, `animal_species.py`, `animal_anim.py` and `animal_clips.py` in order,
+then export each `<Animal>_Rig` with its collection to `assets/animals/<animal>.glb`
+(animation mode "NLA Tracks").
+
 ## Destruction
 
 - **You:** crash into a building, car or person too fast and a limb comes off; much too
