@@ -10,12 +10,12 @@
 //!   L2            reel the rope in
 //!   R1            fire the bazooka
 //!   Cross         jump; wall jump; let go of the rope in the air
-//!   L1 or L3      sprint (on the ground)
+//!   L1 or L3      sprint
 //!   Triangle      respawn
 //!   Share         toggle fullscreen
-//!   Square        air trick: Lily Pad Flip      (see tricks.rs)
-//!   Circle        air trick: Starfish Roll
-//!   L1            air trick: Tadpole Twister (in the air, where sprint does nothing)
+//!   D-pad up      air trick: Lily Pad Flip      (see tricks.rs)
+//!   D-pad L / R   air trick: Starfish Roll
+//!   D-pad down    air trick: Tadpole Twister
 
 use bevy::{input::InputSystems, prelude::*, window::PrimaryWindow};
 
@@ -81,9 +81,9 @@ fn read_pads(
         pad.sprint |= g.pressed(GamepadButton::LeftTrigger) || g.pressed(GamepadButton::LeftThumb);
         pad.respawn |= g.just_pressed(GamepadButton::North);
         pad.fullscreen |= g.just_pressed(GamepadButton::Select);
-        pad.trick[0] |= g.just_pressed(GamepadButton::West);
-        pad.trick[1] |= g.just_pressed(GamepadButton::East);
-        pad.trick[2] |= g.just_pressed(GamepadButton::LeftTrigger);
+        pad.trick[0] |= g.just_pressed(GamepadButton::DPadUp);
+        pad.trick[1] |= g.just_pressed(GamepadButton::DPadLeft) || g.just_pressed(GamepadButton::DPadRight);
+        pad.trick[2] |= g.just_pressed(GamepadButton::DPadDown);
     }
     pad.move_dir = pad.move_dir.clamp_length_max(1.0);
     pad.look = pad.look.clamp_length_max(1.0);

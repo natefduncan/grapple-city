@@ -63,7 +63,7 @@ cargo test
 ## Controls
 
 | Input        | Action                                                        |
-|--------------|---------------------------------------------------------------|
+|----------------------|---------------------------------------------------------|
 | Mouse        | Look around (click to capture the mouse, Esc to release)      |
 | Arrow keys   | Look around                                                   |
 | Left mouse   | Fire the grappling hook; hold to stay attached                |
@@ -82,7 +82,7 @@ plug it in or pair it over Bluetooth before or while the game is running. No mou
 capture is needed.
 
 | PS4 button   | Action                                                        |
-|--------------|---------------------------------------------------------------|
+|----------------------|---------------------------------------------------------|
 | Left stick   | Run, steer in the air, pump your swing (analog)               |
 | Right stick  | Look around                                                   |
 | R2           | Fire the grappling hook; hold to stay attached                |
@@ -98,11 +98,11 @@ capture is needed.
 In the air, with the rope off and not on a wall, pull a trick (one at a time; land
 mid-trick and Pip hurries through the rest):
 
-| Key / button | Trick                                                         |
-|--------------|---------------------------------------------------------------|
-| Q / Square   | Lily Pad Flip: tucked front flip, ends in a ta-da             |
-| E / Circle   | Starfish Roll: splayed-out barrel roll, flutter-kicking       |
-| C / L1       | Tadpole Twister: double pirouette, flapping like a bird       |
+| Key / button         | Trick                                                   |
+|----------------------|---------------------------------------------------------|
+| Q / D-pad up         | Lily Pad Flip: tucked front flip, ends in a ta-da       |
+| E / D-pad left/right | Starfish Roll: splayed-out barrel roll, flutter-kicking |
+| C / D-pad down       | Tadpole Twister: double pirouette, flapping like a bird |
 
 The animations are actions on Pip's rig in `art/pip.blend`, one NLA track each, exported
 into `assets/pip.glb` (animation mode "NLA Tracks"). `GRAPPLE_AUTOPILOT_TEST=tricks`
@@ -126,6 +126,24 @@ You play as Pip, a low-poly frog (358 faces) with a 15-bone rig. The source is
 and `Pip_Rig` selected) after editing. Other players' Pips get their own skin colour.
 Lost limbs collapse the arm or leg bone and fly off as capsules; on death Pip comes apart
 into simple pieces, since a skinned mesh can't be thrown around as debris.
+
+### Animations
+
+`src/anim.rs` cross-fades Pip between five looping clips by what he's doing, for your Pip
+and other players' alike:
+
+| Clip   | When                       | What it looks like                                      |
+|--------|----------------------------|---------------------------------------------------------|
+| Idle   | standing still             | belly-breathing bob, head tilting side to side          |
+| Run    | on the ground              | high knees, floppy arms; plays faster the faster you go |
+| Sprint | above 14 m/s, wall running | leaning way forward, arms windmilling                   |
+| Fall   | in the air, rope off       | arms flapping overhead, legs bicycling                  |
+| Swing  | hook out or attached       | right hand up on the rope, left arm waving, legs kicking|
+
+The rope comes out of Pip's right hand. The clips are keyframed by the
+`pip_locomotion.py` text block in `art/pip.blend` (helpers in `pip_anim_lib.py`): run both
+in Blender's Text Editor to rebuild them, then export with animation mode "NLA Tracks".
+`GRAPPLE_AUTOPILOT_TEST=anims` checks idle, run, sprint and fall with screenshots.
 
 ## Destruction
 

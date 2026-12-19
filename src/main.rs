@@ -30,6 +30,7 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, Monitor, PrimaryWindow, WindowMode},
 };
 
+mod anim;
 mod city;
 mod debris;
 mod facade;
@@ -123,6 +124,7 @@ fn main() {
             injury::InjuryPlugin,
             weapons::WeaponsPlugin,
             pad::PadPlugin,
+            anim::AnimPlugin,
             sky::SkyPlugin,
             tricks::TricksPlugin,
         ))
@@ -755,15 +757,30 @@ const PIP_LIMB_BONES: [(&str, u8); 4] = [
 struct PipTint(Color);
 
 /// Spawns a runner's model under `b`, centred on the collider. `tint` recolours the skin.
+/// Where Pip's model sits inside a player's body entity: feet at the bottom of the
+/// collider; the model faces +Z, the body faces -Z.
+fn pip_model_transform() -> Transform {
+    Transform {
+        translation: Vec3::Y * -PLAYER_RADIUS,
+        rotation: Quat::from_rotation_y(std::f32::consts::PI),
+        scale: Vec3::splat(PIP_SCALE),
+    }
+}
+
+/// Where the rope leaves Pip: the right hand, given the body entity's world transform.
+/// Before the model has loaded, a point above the middle of the body instead.
+fn pip_hand(body_world: &Transform, avatar: Option<&anim::PipAvatar>) -> Vec3 {
+    match avatar.and_then(|a| a.hand_local) {
+        Some(hand) => body_world.mul_transform(pip_model_transform()).transform_point(hand),
+        None => body_world.translation + Vec3::Y * 0.9,
+    }
+}
+
 fn spawn_avatar(b: &mut ChildSpawnerCommands, parts: &AvatarParts, tint: Option<Color>) {
     let mut model = b.spawn((
         WorldAssetRoot(parts.pip.clone()),
-        // Feet at the bottom of the collider; the model faces +Z, the body faces -Z.
-        Transform {
-            translation: Vec3::Y * -PLAYER_RADIUS,
-            rotation: Quat::from_rotation_y(std::f32::consts::PI),
-            scale: Vec3::splat(PIP_SCALE),
-        },
+        pip_model_transform(),
+        anim::PipAvatar::default(),
     ));
     if let Some(color) = tint {
         model.insert(PipTint(color));
@@ -941,7 +958,7 @@ fn setup_hud(mut commands: Commands, target: Res<SceneTarget>) {
              RMB: reel in | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
              Controller: L stick move | R stick look | R2 grapple | L2 reel | X jump | L1/L3 sprint | \
              R1 bazooka | Triangle respawn\n\
-             Air tricks (in the air, rope off): Q / Square flip | E / Circle roll | C / L1 twister",
+             Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister",
         ),
         TextFont {
             font_size: FontSize::Px(14.0),
@@ -1492,26 +1509,10 @@ fn update_visuals(
         (&mut Transform, &mut Visibility),
         (With<Hook>, Without<Rope>, Without<Player>, Without<PlayerBody>),
     >,
+    avatar: Query<&anim::PipAvatar>,
+    body_children: Single<&Children, With<PlayerBody>>,
 ) {
     let (ptf, p) = *player;
-    let hand = ptf.translation + Vec3::Y * 0.9;
-
-    let hook_pos = match *grapple {
-        Grapple::Idle => None,
-        Grapple::Flying { pos, .. } => Some(pos),
-        Grapple::Attached { anchor, .. } => Some(anchor),
-    };
-
-    // Rope and hook
-    if let Some(end) = hook_pos {
-        *rope.1 = Visibility::Visible;
-        *rope.0 = rope_transform(hand, end);
-        *hook.1 = Visibility::Visible;
-        hook.0.translation = end;
-    } else {
-        *rope.1 = Visibility::Hidden;
-        *hook.1 = Visibility::Hidden;
-    }
 
     // Body orientation: lean along the rope while swinging, face the motion otherwise.
     let up = match *grapple {
@@ -1533,6 +1534,24 @@ fn update_visuals(
     let target = Transform::default().looking_to(fwd, up).rotation;
     let t = (10.0 * time.delta_secs()).min(1.0);
     body.rotation = body.rotation.slerp(target, t);
+
+    // Rope and hook, the rope coming out of Pip's (animated) right hand.
+    let hook_pos = match *grapple {
+        Grapple::Idle => None,
+        Grapple::Flying { pos, .. } => Some(pos),
+        Grapple::Attached { anchor, .. } => Some(anchor),
+    };
+    if let Some(end) = hook_pos {
+        let pip = body_children.iter().find_map(|c| avatar.get(c).ok());
+        let hand = pip_hand(&ptf.mul_transform(**body), pip);
+        *rope.1 = Visibility::Visible;
+        *rope.0 = rope_transform(hand, end);
+        *hook.1 = Visibility::Visible;
+        hook.0.translation = end;
+    } else {
+        *rope.1 = Visibility::Hidden;
+        *hook.1 = Visibility::Hidden;
+    }
 }
 
 fn update_hud(

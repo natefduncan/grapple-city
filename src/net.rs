@@ -146,6 +146,15 @@ pub struct RemotePlayer {
 }
 
 impl RemotePlayer {
+    /// The entity the avatar hangs from (it turns to face where they're going).
+    pub fn body(&self) -> Entity {
+        self.body
+    }
+
+    pub fn hooked(&self) -> bool {
+        self.hook.is_some()
+    }
+
     pub fn velocity(&self) -> Vec3 {
         self.net_vel
     }
@@ -633,6 +642,7 @@ fn animate_remotes(
     time: Res<Time>,
     mut remotes: Query<(&mut RemotePlayer, &mut Transform)>,
     mut parts: Query<(&mut Transform, &mut Visibility), Without<RemotePlayer>>,
+    avatars: Query<(&ChildOf, &crate::anim::PipAvatar)>,
 ) {
     let now = time.elapsed_secs();
     let k = 1.0 - (-SMOOTHING * time.delta_secs()).exp();
@@ -649,7 +659,9 @@ fn animate_remotes(
             body.rotation = body.rotation.slerp(r.net_rot, k);
         }
 
-        let hand = tf.translation + Vec3::Y * 0.9;
+        let body_local = parts.get(r.body).map(|(t, _)| *t).unwrap_or_default();
+        let pip = avatars.iter().find(|(c, _)| c.parent() == r.body).map(|(_, a)| a);
+        let hand = crate::pip_hand(&tf.mul_transform(body_local), pip);
         if let Ok((mut rope_tf, mut vis)) = parts.get_mut(r.rope) {
             match r.hook {
                 Some(end) => {
