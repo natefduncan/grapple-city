@@ -75,6 +75,7 @@ cargo test
 | F or middle mouse | Fire the bazooka (works while swinging)                  |
 | G            | Get into (steal) a car or plane, or get out                   |
 | R            | Respawn                                                       |
+| T            | Talk to the nearest pedestrian (see Pedestrian voices)        |
 | M            | Mute / unmute                                                 |
 | F11          | Toggle fullscreen                                             |
 | Esc          | Pause menu (see below)                                        |
@@ -140,7 +141,13 @@ To set it up:
    to type any OpenRouter model id. Choose a non-reasoning model: reasoning ones are
    slow, and can use up the line's token allowance thinking.
 
-**Pedestrian voices** turns it all off. Each line is one small chat request (a few
+You can also talk to them: walk up to someone and press **T**. Type, Enter to say it,
+and they answer out loud (and in the chat box) in character, remembering what's happened
+to them today: knock someone flat and then try chatting, and they may not be friendly.
+They stop and face you while you talk, and remember the conversation if you come back.
+Enter on an empty line or Esc leaves; walking off or knocking them over ends it too.
+
+**Pedestrian voices** turns the reactions off. Each line is one small chat request (a few
 hundred tokens in, a dozen out); at most four are in flight at once, and each person
 waits a few seconds between lines.
 

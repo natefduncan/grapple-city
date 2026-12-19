@@ -5,6 +5,7 @@
 //!   Esc          pause menu (settings; the game keeps running), see menu.rs
 //!   Arrow keys   look around (works even where the mouse can't be captured)
 //!   F11          toggle fullscreen
+//!   T            talk to the nearest pedestrian (see chat.rs)
 //!   Left mouse   fire the grappling hook at the crosshair; hold to stay attached, release to let go
 //!   Right mouse  reel the rope in while attached
 //!   V / mouse back button  second web, the same as the first; hold to keep it (see web2.rs)
@@ -35,6 +36,7 @@ use bevy::{
 };
 
 mod anim;
+mod chat;
 mod city;
 mod debris;
 mod facade;
@@ -184,6 +186,7 @@ fn main() {
             clouds::CloudsPlugin,
             sound::SoundPlugin,
             voices::VoicesPlugin,
+            chat::ChatPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -652,7 +655,7 @@ struct SpeedText;
 struct HelpText;
 
 const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | G: steal car/plane | R: respawn | M: mute | F11: fullscreen\n\
+     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | G: steal car/plane | R: respawn | T: talk | M: mute | F11: fullscreen\n\
      Controller: L stick move | R stick look | R2 grapple | L2 second web | Circle reel | X jump | L1/L3 sprint | \
      R1 bazooka | Square steal car/plane | Triangle respawn | Options menu\n\
      Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";

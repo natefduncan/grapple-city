@@ -16,6 +16,9 @@
 //! never waits for them; a few at most are in flight at once, and each person has a
 //! short cooldown, so a pile-up doesn't set off a hundred requests.
 //!
+//! The player can also talk to whoever's nearest (see chat.rs): their replies come
+//! through here too, written with what's happened to them today in mind.
+//!
 //! Piper isn't in the repository: `fetch-piper.sh` downloads it, and its voice, into
 //! assets/piper/. Without it, or without a key, everything here quietly does nothing.
 
@@ -62,6 +65,7 @@ impl Plugin for VoicesPlugin {
         install_tls();
         let (tx, rx) = channel();
         app.add_message::<Bark>()
+            .add_message::<Said>()
             .insert_resource(Voices {
                 tx,
                 rx: Mutex::new(rx),
@@ -69,6 +73,7 @@ impl Plugin for VoicesPlugin {
                 in_flight: 0,
                 last_asked: HashMap::new(),
                 said: HashMap::new(),
+                events: HashMap::new(),
                 last_error: f32::NEG_INFINITY,
             })
             .init_resource::<Subtitles>()
@@ -88,6 +93,13 @@ pub enum Bark {
     LimbLost { limb: &'static str, left: u32, speed: f32, landing: bool, at: Vec3 },
     /// The local player was killed.
     PlayerDied { at: Vec3 },
+}
+
+/// A conversation reply (see chat.rs) has been spoken, or couldn't be.
+#[derive(Message, Clone, Debug)]
+pub struct Said {
+    pub ped: Entity,
+    pub text: Result<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,10 +124,12 @@ struct Line {
     asked_at: f32,
     result: Result<(String, Vec<f32>, u32), String>,
     pitch: f32,
+    /// A reply in a conversation, rather than a reaction.
+    chat: bool,
 }
 
 #[derive(Resource)]
-struct Voices {
+pub struct Voices {
     tx: Sender<Line>,
     rx: Mutex<Receiver<Line>>,
     piper: Arc<Mutex<Option<Piper>>>,
@@ -124,6 +138,8 @@ struct Voices {
     last_asked: HashMap<u32, f32>,
     /// Each pedestrian's (or Pip's) last few lines.
     said: HashMap<u32, VecDeque<String>>,
+    /// The last few things that happened to each pedestrian.
+    events: HashMap<u32, VecDeque<String>>,
     /// When we last showed an error, so they don't flood the screen.
     last_error: f32,
 }
@@ -250,6 +266,7 @@ fn ask(
             }
             voices.last_asked.insert(mk, now);
             voices.in_flight += 1;
+            remember(voices.events.entry(mk).or_default(), event.clone());
 
             let (name, character, speaker, pitch) = match who {
                 Speaker::Pip => ("Pip".to_string(), PIP.to_string(), PIP_SPEAKER % speakers, 1.0),
@@ -260,22 +277,103 @@ fn ask(
                 }
             };
             let history = voices.said.get(&mk).map(|v| v.iter().cloned().collect::<Vec<_>>()).unwrap_or_default();
-            let prompt = user_prompt(&character, &event, &history);
-            let model = settings.chat_model.clone();
-            let key = key.clone();
-            let tx = voices.tx.clone();
-            let piper = voices.piper.clone();
-            std::thread::spawn(move || {
-                let result = write_line(&key, &model, &prompt).and_then(|text| {
-                    let mut piper = piper.lock().unwrap();
-                    let p = piper.as_mut().ok_or("piper isn't installed")?;
-                    let (samples, rate) = p.say(&text, speaker)?;
-                    Ok((text, samples, rate))
-                });
-                let _ = tx.send(Line { who, name, asked_at: now, result, pitch });
+            let messages = serde_json::json!([
+                { "role": "system", "content": SYSTEM },
+                { "role": "user", "content": user_prompt(&character, &event, &history) },
+            ]);
+            voices.speak_later(Speech {
+                who,
+                name,
+                key: key.clone(),
+                model: settings.chat_model.clone(),
+                messages,
+                speaker,
+                pitch,
+                asked_at: now,
+                chat: false,
             });
         }
     }
+}
+
+fn remember(memory: &mut VecDeque<String>, s: String) {
+    memory.push_back(s);
+    while memory.len() > MEMORY {
+        memory.pop_front();
+    }
+}
+
+/// A line to write and speak on a worker thread.
+struct Speech {
+    who: Speaker,
+    name: String,
+    key: String,
+    model: String,
+    messages: serde_json::Value,
+    speaker: u32,
+    pitch: f32,
+    asked_at: f32,
+    chat: bool,
+}
+
+impl Voices {
+    fn speak_later(&self, s: Speech) {
+        let tx = self.tx.clone();
+        let piper = self.piper.clone();
+        std::thread::spawn(move || {
+            let max_tokens = if s.chat { 300 } else { 200 };
+            let result = complete(&s.key, &s.model, s.messages, max_tokens, !s.chat).and_then(|text| {
+                let mut piper = piper.lock().unwrap();
+                let p = piper.as_mut().ok_or("Piper isn't installed (run fetch-piper.sh)")?;
+                let (samples, rate) = p.say(&text, s.speaker)?;
+                Ok((text, samples, rate))
+            });
+            let _ = tx.send(Line { who: s.who, name: s.name, asked_at: s.asked_at, result, pitch: s.pitch, chat: s.chat });
+        });
+    }
+
+    /// Asks pedestrian `ped` to reply to a conversation with Pip: `talk` is what's been
+    /// said so far, oldest first, each marked true if Pip said it. The reply comes back
+    /// as a `Said` message once it's been spoken.
+    pub fn reply(&mut self, settings: &Settings, now: f32, ped: Entity, who: &Pedestrian, talk: &[(bool, String)]) -> Result<(), String> {
+        let key = api_key(settings).ok_or("no OpenRouter key (Esc > OpenRouter key)")?;
+        let speakers = self.piper.try_lock().map(|p| p.as_ref().map(|p| p.speakers)).unwrap_or(Some(u32::MAX));
+        let speakers = speakers.ok_or("Piper isn't installed (run fetch-piper.sh)")?;
+        let id = who.id();
+        let character = Character::new(id, who.species_name(), who.size());
+        let mk = id as u32;
+        let mut about = format!("{}\n\nYou were walking down the street.", character.describe());
+        if let Some(events) = self.events.get(&mk).filter(|e| !e.is_empty()) {
+            about.push_str(" Things that have happened to you today, oldest first:");
+            for e in events {
+                about.push_str("\n- ");
+                about.push_str(e);
+            }
+        }
+        let mut messages = vec![serde_json::json!({ "role": "system", "content": format!("{CHAT_SYSTEM}\n\n{about}") })];
+        for (pip, text) in talk {
+            let role = if *pip { "user" } else { "assistant" };
+            messages.push(serde_json::json!({ "role": role, "content": text }));
+        }
+        self.in_flight += 1;
+        self.speak_later(Speech {
+            who: Speaker::Ped { entity: ped, id },
+            name: character.name.clone(),
+            key,
+            model: settings.chat_model.clone(),
+            messages: serde_json::Value::Array(messages),
+            speaker: id as u32 * 7919 % speakers.max(1),
+            pitch: character.pitch(),
+            asked_at: now,
+            chat: true,
+        });
+        Ok(())
+    }
+}
+
+/// A pedestrian's name, as their character has it.
+pub fn name_of(who: &Pedestrian) -> String {
+    Character::new(who.id(), who.species_name(), who.size()).name
 }
 
 /// The nearest pedestrian on their feet within sight of `at`, if any.
@@ -333,6 +431,7 @@ fn hear(
     time: Res<Time>,
     exists: Query<(), With<Pedestrian>>,
     mut subtitles: ResMut<Subtitles>,
+    mut said: MessageWriter<Said>,
 ) {
     let now = time.elapsed_secs();
     let lines: Vec<Line> = voices.rx.lock().unwrap().try_iter().collect();
@@ -340,6 +439,12 @@ fn hear(
         voices.in_flight = voices.in_flight.saturating_sub(1);
         let (text, samples, rate) = match line.result {
             Ok(r) => r,
+            Err(e) if line.chat => {
+                if let Speaker::Ped { entity, .. } = line.who {
+                    said.write(Said { ped: entity, text: Err(e) });
+                }
+                continue;
+            }
             Err(e) => {
                 warn!("voices: {e}");
                 if now - voices.last_error > 10.0 {
@@ -349,7 +454,7 @@ fn hear(
                 continue;
             }
         };
-        if now - line.asked_at > STALE_AFTER {
+        if now - line.asked_at > STALE_AFTER && !line.chat {
             continue;
         }
         let by = match line.who {
@@ -362,13 +467,14 @@ fn hear(
             Speaker::Pip => None,
         };
         info!("voices: {} ({:.1}s): {text}", line.name, now - line.asked_at);
-        let memory = voices.said.entry(memory_key(line.who)).or_default();
-        memory.push_back(text.clone());
-        while memory.len() > MEMORY {
-            memory.pop_front();
-        }
         sound::speak(&mut commands, samples, rate, by, 1.0, line.pitch);
-        subtitles.say(format!("{}: {text}", line.name));
+        if let (true, Some(ped)) = (line.chat, by) {
+            // The conversation panel shows it.
+            said.write(Said { ped, text: Ok(text) });
+        } else {
+            remember(voices.said.entry(memory_key(line.who)).or_default(), text.clone());
+            subtitles.say(format!("{}: {text}", line.name));
+        }
     }
 }
 
@@ -386,6 +492,18 @@ in the middle of doing. Not a clever one-liner, not a movie quip.\n\n\
 Write it exactly as it should be spoken: spell out yells and noises as they'd sound (AAGH, \
 OW OW OW, hhhuh). No quotation marks, stage directions, asterisks, emoji, or narration. Mild \
 swearing is fine. Never repeat something they've already said.";
+
+const CHAT_SYSTEM: &str = "You are playing one pedestrian in Grapple City, a slapstick game. \
+The pedestrians are animals (mice, foxes and deer) in clothes, going about their day in the city. \
+Pip, the player, a reckless kid who swings around the city on a grappling hook and crashes into \
+everything, has stopped to talk to you, and you're answering out loud.\n\n\
+Stay in character as the person described below. Their personality, job, mood and what's \
+happened to them today all colour how they talk: if a grappling-hook kid knocked them flying \
+earlier, they may well be angry, scared or suspicious that it was Pip. Talk like a real person \
+in a quick street conversation: usually one or two short sentences, casual, with natural \
+hesitations, never a speech. Reply with only the spoken words: no quotation marks, stage \
+directions, asterisks, emoji or narration. Mild swearing is fine. Never say you're an AI or a \
+character in a game.";
 
 const PIP: &str = "You are Pip, the player: a fearless, cocky kid daredevil who swings around \
 the city on a grappling hook and treats getting hurt as part of the fun, though it still hurts.";
@@ -488,20 +606,25 @@ fn install_tls() {
     }
 }
 
-/// Asks the chat model for a line. Runs on a worker thread.
-fn write_line(key: &str, model: &str, prompt: &str) -> Result<String, String> {
+/// Asks the chat model for a line (just its first line if `one_line`). Runs on a
+/// worker thread.
+fn complete(key: &str, model: &str, messages: serde_json::Value, max_tokens: u32, one_line: bool) -> Result<String, String> {
     let body = serde_json::json!({
         "model": model,
-        "messages": [
-            { "role": "system", "content": SYSTEM },
-            { "role": "user", "content": prompt },
-        ],
-        "max_tokens": 200,
+        "messages": messages,
+        "max_tokens": max_tokens,
         "temperature": 1.0,
     });
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(if cfg!(windows) { ureq::tls::TlsProvider::NativeTls } else { ureq::tls::TlsProvider::Rustls })
-        .build();
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    // On Windows, schannel checks the certificate against Windows' own trusted roots:
+    // given a separate root list instead it fails to match OpenRouter's chain ("unable
+    // to find any user-specified roots in the final cert chain").
+    let tls = if cfg!(windows) {
+        TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier)
+    } else {
+        TlsConfig::builder().provider(TlsProvider::Rustls)
+    }
+    .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(15)))
@@ -523,7 +646,12 @@ fn write_line(key: &str, model: &str, prompt: &str) -> Result<String, String> {
         return Err(format!("OpenRouter {status}: {msg:.200}"));
     }
     let content = json["choices"][0]["message"]["content"].as_str().unwrap_or("");
-    clean_line(content).ok_or_else(|| format!("{model} gave an empty line"))
+    let content = if one_line {
+        content.to_string()
+    } else {
+        content.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+    };
+    clean_line(&content).ok_or_else(|| format!("{model} gave an empty line"))
 }
 
 /// Strips what shouldn't be spoken: quotes, stage directions, a leading "Name:".
@@ -547,7 +675,7 @@ fn clean_line(raw: &str) -> Option<String> {
             line = rest.to_string();
         }
     }
-    let line: String = line.chars().take(220).collect();
+    let line: String = line.chars().take(400).collect();
     (line.chars().any(char::is_alphabetic)).then_some(line)
 }
 
@@ -829,16 +957,17 @@ mod tests {
         install_tls();
         let who = Character::new(42, "mouse", 30).describe();
         let prompt = user_prompt(&who, &hit_event(Hitter::Player, 21.0, false, 2), &[]);
+        let messages = |p: &str| serde_json::json!([{ "role": "system", "content": SYSTEM }, { "role": "user", "content": p }]);
         match std::env::var("OPENROUTER_API_KEY") {
             Ok(key) => {
                 for _ in 0..3 {
                     let t = std::time::Instant::now();
-                    let line = write_line(&key, crate::settings::CHAT_MODELS[0], &prompt).unwrap();
+                    let line = complete(&key, crate::settings::CHAT_MODELS[0], messages(&prompt), 200, true).unwrap();
                     println!("{:?}: {line}", t.elapsed());
                 }
             }
             Err(_) => {
-                let err = write_line("sk-or-v1-not-a-key", crate::settings::CHAT_MODELS[0], &prompt).unwrap_err();
+                let err = complete("sk-or-v1-not-a-key", crate::settings::CHAT_MODELS[0], messages(&prompt), 200, true).unwrap_err();
                 println!("{err}");
                 assert!(err.starts_with("OpenRouter 401"), "{err}");
             }

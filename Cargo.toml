@@ -13,9 +13,10 @@ serde_json = "1"
 # Pasting the OpenRouter key into the menu.
 arboard = { version = "3", default-features = false }
 
-# Windows uses its own TLS (schannel): no C to compile, so cargo-xwin builds still work.
+# Windows uses its own TLS (schannel) and trusted roots: no C to compile, so cargo-xwin
+# builds still work.
 [target.'cfg(windows)'.dependencies]
-ureq = { version = "3", default-features = false, features = ["native-tls"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
 # Elsewhere rustls with ring (ureq's default, aws-lc, needs cmake).
 [target.'cfg(not(windows))'.dependencies]

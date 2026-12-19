@@ -153,6 +153,10 @@ struct ValueText(usize);
 #[derive(Component)]
 struct Arrow(usize, i32);
 
+/// Where the menu reads input, for anything that must take it first (see chat.rs).
+#[derive(SystemSet, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct MenuInput;
+
 pub struct MenuPlugin;
 
 impl Plugin for MenuPlugin {
@@ -161,7 +165,11 @@ impl Plugin for MenuPlugin {
             .add_systems(Startup, build_menu)
             .add_systems(
                 PreUpdate,
-                (debug_menu, menu_input).chain().after(InputSystems).after(crate::pad::read_pads),
+                (debug_menu, menu_input)
+                    .chain()
+                    .in_set(MenuInput)
+                    .after(InputSystems)
+                    .after(crate::pad::read_pads),
             )
             .add_systems(Update, show_menu);
     }
@@ -310,27 +318,7 @@ fn menu_input(
 ) {
     let (mut window, mut cursor) = window.into_inner();
     if let Some((row, mut text)) = menu.editing.take() {
-        let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
-        let mut done = None; // Some(true) keeps it, Some(false) cancels
-        for ev in typed.read().filter(|ev| ev.state == ButtonState::Pressed) {
-            match &ev.logical_key {
-                Key::Enter => done = Some(true),
-                Key::Escape => done = Some(false),
-                Key::Backspace => {
-                    text.pop();
-                }
-                _ if ctrl && ev.key_code == KeyCode::KeyV => match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                    Ok(t) => text.push_str(t.trim()),
-                    Err(e) => warn!("couldn't paste: {e}"),
-                },
-                _ if !ctrl => {
-                    if let Some(t) = &ev.text {
-                        text.extend(t.chars().filter(|c| !c.is_control()));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let mut done = type_text(&mut text, &mut typed, &keys);
         for g in &gamepads {
             if g.just_pressed(GamepadButton::South) {
                 done = Some(true);
@@ -343,7 +331,7 @@ fn menu_input(
             Some(false) => {}
             None => menu.editing = Some((row, text)),
         }
-        keys.reset_all();
+        reset_keys_for_typing(&mut keys);
         mouse.reset_all();
         *pad = Pad::default();
         return;
@@ -444,6 +432,47 @@ fn menu_input(
         mouse.reset_all();
         *pad = Pad::default();
     }
+}
+
+/// Ctrl and Cmd, which `type_text` checks for paste.
+const MODIFIERS: [KeyCode; 4] = [KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::SuperLeft, KeyCode::SuperRight];
+
+/// Hides this frame's keys from the game while typing, like `reset_all`, but keeps a held
+/// Ctrl/Cmd: input only re-reports a key when it goes down, so resetting it every frame
+/// would make Ctrl+V type "v" instead of pasting.
+pub(crate) fn reset_keys_for_typing(keys: &mut ButtonInput<KeyCode>) {
+    let drop: Vec<KeyCode> =
+        keys.get_pressed().chain(keys.get_just_released()).copied().filter(|k| !MODIFIERS.contains(k)).collect();
+    for k in drop {
+        keys.reset(k);
+    }
+}
+
+/// Applies this frame's typing to `text`: characters, Backspace, and Ctrl+V to paste.
+/// Returns Some(true) for Enter, Some(false) for Esc.
+pub(crate) fn type_text(text: &mut String, typed: &mut MessageReader<KeyboardInput>, keys: &ButtonInput<KeyCode>) -> Option<bool> {
+    let ctrl = keys.any_pressed(MODIFIERS);
+    let mut done = None;
+    for ev in typed.read().filter(|ev| ev.state == ButtonState::Pressed) {
+        match &ev.logical_key {
+            Key::Enter => done = Some(true),
+            Key::Escape => done = Some(false),
+            Key::Backspace => {
+                text.pop();
+            }
+            _ if ctrl && ev.key_code == KeyCode::KeyV => match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                Ok(t) => text.extend(t.trim().chars().filter(|c| !c.is_control())),
+                Err(e) => warn!("couldn't paste: {e}"),
+            },
+            _ if !ctrl => {
+                if let Some(t) = &ev.text {
+                    text.extend(t.chars().filter(|c| !c.is_control()));
+                }
+            }
+            _ => {}
+        }
+    }
+    done
 }
 
 enum Action {

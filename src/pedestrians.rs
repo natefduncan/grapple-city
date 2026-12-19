@@ -448,18 +448,20 @@ fn attach_anims(
     }
 }
 
-/// Walk while walking (faster for brisk walkers), flail while flying or skidding along,
+/// Walk while walking (faster for brisk walkers), stand still while talking, flail while flying or skidding along,
 /// lie there dazed, then walk it off.
 fn animate(
     assets: Res<PedAssets>,
-    peds: Query<&Pedestrian>,
+    peds: Query<(&Pedestrian, Has<crate::chat::Chatting>)>,
     mut players: Query<(&mut PedAnim, &mut AnimationPlayer, &mut AnimationTransitions)>,
 ) {
     for (mut anim, mut player, mut transitions) in &mut players {
-        let Ok(ped) = peds.get(anim.ped) else {
+        let Ok((ped, chatting)) = peds.get(anim.ped) else {
             continue;
         };
         let (clip, speed) = match ped.state {
+            // Stood still, talking: hold the walk mid-stride.
+            PedState::Walking if chatting => (WALK, 0.0),
             PedState::Walking => (WALK, ped.speed / WALK_PACE),
             PedState::Knocked { landed, .. } => {
                 let skidding = Vec2::new(ped.vel.x, ped.vel.z).length() > 4.0;
@@ -694,7 +696,8 @@ fn mirror_peds(
     }
 }
 
-fn walk(time: Res<Time>, mut peds: Query<(&mut Pedestrian, &mut Transform)>) {
+/// (Not while someone's talking to them: see chat.rs.)
+fn walk(time: Res<Time>, mut peds: Query<(&mut Pedestrian, &mut Transform), Without<crate::chat::Chatting>>) {
     let dt = time.delta_secs().min(0.1);
     for (mut ped, mut tf) in &mut peds {
         if !matches!(ped.state, PedState::Walking) {
