@@ -64,7 +64,7 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 8;
+const VERSION: u8 = 9;
 /// What follows the version byte: a player's state, or a batch of the host's cars and
 /// pedestrians.
 const KIND_PLAYER: u8 = 0;
@@ -183,6 +183,11 @@ impl Net {
             .collect()
     }
 
+    /// The density settings of player `id` (see density.rs), if we've heard from them.
+    pub fn peer_density(&self, id: u64) -> Option<[u16; 4]> {
+        self.peers.get(&id).map(|p| p.density)
+    }
+
     /// Only to players we've heard from: no broadcasts (for the host's big world packets).
     fn send_to_peers(&self, packet: &[u8]) {
         for p in self.peers.values() {
@@ -215,6 +220,8 @@ struct Peer {
     damage: u64,
     /// Their world: id, age and their seniority in it, as last heard.
     world: (u64, f32, f32),
+    /// Their density settings (see density.rs), as last heard.
+    density: [u16; 4],
     heard: f32,
     entity: Entity,
 }
@@ -292,6 +299,8 @@ struct State {
     world: (u64, f32, f32),
     /// Their rope's pull on a car or person since the last packet (see world::TowOut).
     tow: Option<(Kind, u16, Vec3, Vec3, Vec3)>,
+    /// Their density settings, in percent (see density.rs).
+    density: [u16; 4],
 }
 
 // ---------- wire format ----------
@@ -300,7 +309,8 @@ struct State {
 // rocket u32, 3xf32 (from / at), 3xf32 (dir; zero for explosions); then damage digest u64,
 // blast count u8, and per blast 3xf32 (where) and f32 (radius); then world id u64, world
 // age f32, seniority f32, tow flag u8 (0 none, 1 car, 2 person) and if set: id u16, then
-// 3x3xf32 (where on it, velocity change, displacement).
+// 3x3xf32 (where on it, velocity change, displacement); then the second web, the ride
+// and the police (see `encode`), and last the density settings, 4xu16 percent.
 // Little-endian throughout. (After the version byte comes a kind byte: 0 for this, 1 for a
 // world packet: sender id u64, then records of tag u8 (0 car, 1 person, 2 car roster,
 // 3 person roster), length u16 and the record: for cars and people, as traffic::write_car
@@ -382,6 +392,7 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
         w.vec3(c.pos);
         w.f32(c.yaw);
     }
+    s.density.iter().for_each(|&d| w.u16(d));
     w.0
 }
 
@@ -459,6 +470,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
             police.push(c);
         }
     }
+    let density = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
     let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite() && hook2.is_finite();
     if !finite || rot.length_squared() < 0.5 {
         return None;
@@ -477,6 +489,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         damage,
         world,
         tow,
+        density,
     };
     Some((id, seq, state))
 }
@@ -576,6 +589,7 @@ fn send(
     city: Res<crate::city::City>,
     shared: Res<Shared>,
     mut tow: ResMut<TowOut>,
+    settings: Res<crate::settings::Settings>,
     player: Single<(&Transform, &Player, &Injuries)>,
     body: Single<&Transform, (With<PlayerBody>, Without<Player>)>,
 ) {
@@ -630,6 +644,7 @@ fn send(
             damage,
             world: (shared.world_id, shared.world_age, shared.seniority),
             tow: tow.0.take(),
+            density: settings.density,
         },
     );
     net.send_to_all(&packet);
@@ -839,6 +854,7 @@ fn receive(
                 peer.heard = now;
                 peer.damage = state.damage_digest;
                 peer.world = state.world;
+                peer.density = state.density;
                 damage.0.extend_from_slice(&state.damage);
                 if shared.host {
                     tows.0.extend(state.tow);
@@ -861,7 +877,16 @@ fn receive(
                 damage.0.extend_from_slice(&state.damage);
                 net.peers.insert(
                     id,
-                    Peer { addr: from, seq, events_seen, damage: state.damage_digest, world: state.world, heard: now, entity },
+                    Peer {
+                        addr: from,
+                        seq,
+                        events_seen,
+                        damage: state.damage_digest,
+                        world: state.world,
+                        density: state.density,
+                        heard: now,
+                        entity,
+                    },
                 );
             }
         }
@@ -1198,6 +1223,7 @@ mod tests {
             damage: vec![(Vec3::new(38.0, 7.0, -30.5), 3.5), (Vec3::new(-2.0, 50.0, 1.0), 3.5)],
             world: (99, 12.5, 3.25),
             tow: Some((Kind::Car, 17, Vec3::new(0.0, 0.8, 2.2), Vec3::X, Vec3::new(0.0, 0.1, 0.0))),
+            density: [30, 400, 0, 250],
         };
         let bytes = encode(0xDEAD_BEEF, 42, &s);
         let (id, seq, d) = decode(&bytes).expect("decodes");
@@ -1212,6 +1238,7 @@ mod tests {
         assert_eq!(d.damage, s.damage);
         assert_eq!(d.world, s.world);
         assert_eq!(d.tow, s.tow);
+        assert_eq!(d.density, s.density);
 
         let none = encode(1, 1, &State { hook: None, tow: None, ..s });
         assert_eq!(decode(&none).unwrap().2.hook, None);
@@ -1220,13 +1247,13 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"hello").is_none());
-        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None });
+        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None, density: [100; 4] });
         bytes[4] = VERSION + 1;
         assert!(decode(&bytes).is_none());
         bytes[4] = VERSION;
         bytes[5] = KIND_WORLD;
         assert!(decode(&bytes).is_none());
-        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None })[..30];
+        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None, density: [100; 4] })[..30];
         assert!(decode(truncated).is_none());
     }
 }

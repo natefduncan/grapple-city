@@ -88,7 +88,7 @@ impl Grid {
 
     /// Cells whose centres lie in [min, max), as a half-open range clamped to the grid.
     /// A box thinner than a cell still gets the cells containing its centre.
-    fn cells_in(&self, min: Vec3, max: Vec3) -> (IVec3, IVec3) {
+    pub fn cells_in(&self, min: Vec3, max: Vec3) -> (IVec3, IVec3) {
         let mut lo = ((min - self.origin) / VOXEL - 0.5).ceil().as_ivec3();
         let mut hi = ((max - self.origin) / VOXEL - 0.5).ceil().as_ivec3();
         let mid = self.cell_of((min + max) * 0.5);

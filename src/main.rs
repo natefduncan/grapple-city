@@ -39,8 +39,10 @@ mod anim;
 mod chat;
 mod city;
 mod debris;
+mod density;
 mod facade;
 mod injury;
+mod interiors;
 mod menu;
 mod net;
 mod pad;
@@ -187,6 +189,8 @@ fn main() {
             sound::SoundPlugin,
             voices::VoicesPlugin,
             chat::ChatPlugin,
+            density::DensityPlugin,
+            interiors::InteriorsPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()

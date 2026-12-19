@@ -32,7 +32,6 @@ use crate::{
     Player, BLOCKS, BLOCK_SIZE, GRAVITY, PLAYER_RADIUS,
 };
 
-const BIRD_COUNT: usize = 180;
 const FLOCKS: usize = 6;
 const MIN_SPEED: f32 = 9.0;
 const MAX_SPEED: f32 = 17.0;
@@ -124,6 +123,7 @@ fn setup_birds(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut next: ResMut<NextBird>,
+    settings: Res<crate::settings::Settings>,
 ) {
     // Body: a stretched diamond with a little tail fan, facing -Z.
     let (nose, tail) = (Vec3::new(0.0, 0.02, -0.32), Vec3::new(0.0, 0.0, 0.22));
@@ -148,7 +148,8 @@ fn setup_birds(
         feathers: colors.map(|c| materials.add(c)),
     };
     let mut rng = rand::rng();
-    for _ in 0..BIRD_COUNT {
+    let count = crate::density::count(crate::density::BIRDS, settings.density[crate::density::BIRDS]);
+    for _ in 0..count {
         let id = next.0;
         next.0 += 1;
         let flock = rng.random_range(0..FLOCKS as u8);
@@ -408,19 +409,34 @@ fn gone_birds(
     });
 }
 
-/// The host keeps the numbers up, bringing new birds in at the edge of the map.
+/// The host keeps the numbers to the density (see density.rs), bringing new birds in at
+/// the edge of the map, or sending the ones furthest out away. (Followers drop those
+/// when the host stops mentioning them.)
 fn refill_birds(
     mut commands: Commands,
     shared: Res<Shared>,
+    density: Res<crate::density::Density>,
     assets: Res<BirdAssets>,
     mut next: ResMut<NextBird>,
-    birds: Query<(), With<Bird>>,
+    birds: Query<(Entity, &Transform, &Grabbable), With<Bird>>,
 ) {
     if !shared.host {
         return;
     }
+    let want = density.count(crate::density::BIRDS);
+    let have = birds.iter().count();
+    if have > want {
+        // Not one that's hooked or being held.
+        let mut far: Vec<(f32, Entity)> =
+            birds.iter().filter(|(_, _, g)| g.tug == Vec3::ZERO).map(|(e, tf, _)| (-tf.translation.length(), e)).collect();
+        far.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, e) in far.into_iter().take(have - want) {
+            commands.entity(e).despawn();
+        }
+        return;
+    }
     let mut rng = rand::rng();
-    for _ in birds.iter().count()..BIRD_COUNT {
+    for _ in have..want {
         let id = next.0;
         next.0 = next.0.wrapping_add(1);
         let a = rng.random_range(0.0..std::f32::consts::TAU);

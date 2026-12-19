@@ -7,7 +7,7 @@
 
 use bevy::{camera::visibility::VisibilityRange, light::NotShadowCaster, prelude::*};
 
-use crate::{birds::Bird, debris::Debris, pedestrians::Pedestrian, police::Cop, rubble::Rubble, traffic::Car};
+use crate::{birds::Bird, debris::Debris, pedestrians::{Critter, Pedestrian}, police::Cop, rubble::Rubble, traffic::Car};
 
 /// How far each kind of thing is drawn (m): the start and end of the fade.
 const PEOPLE: (f32, f32) = (150.0, 170.0);
@@ -36,12 +36,14 @@ fn tag(
     mut commands: Commands,
     new: Query<(Entity, &Transform), (Added<Mesh3d>, Without<VisibilityRange>)>,
     parents: Query<&ChildOf>,
-    kinds: Query<(Has<Pedestrian>, Has<Car>, Has<Bird>, Has<Debris>, Has<Rubble>, Has<Cop>)>,
+    kinds: Query<(Has<Pedestrian>, Has<Car>, Has<Bird>, Has<Debris>, Has<Rubble>, Has<Cop>, Has<Critter>)>,
 ) {
     for (e, tf) in &new {
         // The thing itself, or the nearest ancestor that's one of ours.
         let found = std::iter::once(e).chain(parents.iter_ancestors(e)).find_map(|a| {
-            let (ped, car, bird, debris, rubble, cop) = kinds.get(a).ok()?;
+            let (ped, car, bird, debris, rubble, cop, critter) = kinds.get(a).ok()?;
+            // (Office workers count as people.)
+            let ped = ped || critter;
             (ped || car || bird || debris || rubble || cop).then_some((ped, car, bird, debris, rubble, cop))
         });
         let Some((ped, car, bird, debris, rubble, _cop)) = found else {

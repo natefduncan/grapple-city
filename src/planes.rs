@@ -1,4 +1,4 @@
-//! Planes: up to two light aircraft circling above the rooftops.
+//! Planes: light aircraft circling above the rooftops (two at the usual density).
 //!
 //! A plane cruises just under the clouds, wandering, and turns back for the middle when
 //! it nears the edge of the map. It climbs over anything tall in its way, but a rope can
@@ -30,7 +30,6 @@ use crate::{
     BLOCKS, BLOCK_SIZE,
 };
 
-pub const MAX_PLANES: usize = 2;
 const SPEED: f32 = 34.0;
 /// Cruising height: above the tallest towers, below the clouds.
 const ALTITUDE: f32 = 168.0;
@@ -94,7 +93,7 @@ pub struct PlanesPlugin;
 
 impl Plugin for PlanesPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Due(vec![0.5, 3.0]))
+        app.insert_resource(Due(Vec::new()))
             .add_systems(Startup, setup_planes)
             .add_observer(paint_planes)
             .add_systems(
@@ -180,24 +179,39 @@ fn new_goal(rng: &mut impl Rng) -> Vec2 {
     Vec2::new(rng.random_range(-0.6..0.6), rng.random_range(-0.6..0.6)) * EDGE
 }
 
-/// The host: brings in planes that are due, from the edge of the map.
+/// The host: brings in planes that are due, from the edge of the map, keeping to the
+/// density (see density.rs): more are sent for, or the furthest out leave, when it
+/// changes. (Followers drop those when the host stops mentioning them.)
 fn spawn_due(
     mut commands: Commands,
     time: Res<Time>,
     shared: Res<Shared>,
+    density: Res<crate::density::Density>,
     assets: Res<PlaneAssets>,
     mut due: ResMut<Due>,
-    planes: Query<&Plane>,
+    planes: Query<(Entity, &Plane, &Transform)>,
 ) {
     if !shared.host {
         return;
     }
+    let want = density.count(crate::density::PLANES);
     let count = planes.iter().count();
-    // Never more than MAX_PLANES, coming or here.
-    due.0.truncate(MAX_PLANES.saturating_sub(count));
+    if count > want {
+        let mut far: Vec<(f32, Entity)> = planes.iter().map(|(e, _, tf)| (-tf.translation.xz().length(), e)).collect();
+        far.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, e) in far.into_iter().take(count - want) {
+            commands.entity(e).despawn();
+        }
+    }
+    // Never more than wanted, coming or here; and send for any that are missing.
+    due.0.truncate(want.saturating_sub(count));
+    while count + due.0.len() < want {
+        let wait = 1.0 + due.0.len() as f32 * 2.5;
+        due.0.push(wait);
+    }
     let dt = time.delta_secs();
     let mut rng = rand::rng();
-    let mut next = planes.iter().map(|p| p.id + 1).max().unwrap_or(0);
+    let mut next = planes.iter().map(|(_, p, _)| p.id + 1).max().unwrap_or(0);
     due.0.retain_mut(|t| {
         *t -= dt;
         if *t > 0.0 {

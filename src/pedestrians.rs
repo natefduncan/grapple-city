@@ -26,6 +26,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
     debris::{self, DebrisAssets, Mayhem, MeshParts},
+    density,
     net::{NetEvent, Outbox},
     sound::{self, Sfx},
     tow::Kind,
@@ -42,7 +43,8 @@ use crate::{
     City, Player, BLOCKS, GRAVITY, PLAYER_RADIUS,
 };
 
-const PED_COUNT: usize = 600;
+/// Most that come or go in one frame when the density changes.
+const KEEP_PER_FRAME: usize = 25;
 /// Height of a pedestrian's centre above the ground while standing.
 const STAND_HEIGHT: f32 = 0.95;
 /// ... and while lying down.
@@ -68,7 +70,15 @@ impl Plugin for PedestriansPlugin {
             .add_systems(Startup, spawn_pedestrians)
             .add_systems(
                 Update,
-                (walk, collide, tumble, shatter_pedestrians.run_if(world::hosting), build_graphs, attach_anims, animate)
+                (
+                    walk,
+                    collide,
+                    tumble,
+                    (shatter_pedestrians, keep_peds).chain().run_if(world::hosting),
+                    build_graphs,
+                    attach_anims,
+                    animate,
+                )
                     .chain()
                     .after(crate::simulate),
             )
@@ -127,9 +137,54 @@ struct AnimalModel {
 }
 
 #[derive(Resource)]
-struct PedAssets {
+pub(crate) struct PedAssets {
     animals: Vec<AnimalModel>,
     shirts: Vec<Handle<StandardMaterial>>,
+}
+
+/// An animal that isn't a pedestrian (an office worker: see interiors.rs). Whoever owns
+/// it picks the clip, and how fast it plays; `animate` does the rest.
+#[derive(Component)]
+pub(crate) struct Critter {
+    look: [u8; 3],
+    pub clip: usize,
+    pub speed: f32,
+}
+
+/// Clips a `Critter` can play.
+pub(crate) const CLIP_WALK: usize = WALK;
+pub(crate) const CLIP_FLAIL: usize = FLAIL;
+pub(crate) const CLIP_DAZED: usize = DAZED;
+/// How high a standing animal's origin is above its feet.
+pub(crate) const CRITTER_STAND: f32 = STAND_HEIGHT;
+
+/// Spawns an animal with a random species, size and shirt at `tf` (its origin
+/// CRITTER_STAND above its feet, facing -Z), as a `Critter`, with `extra` on it.
+pub(crate) fn spawn_critter(commands: &mut Commands, assets: &PedAssets, rng: &mut impl Rng, tf: Transform, extra: impl Bundle) -> Entity {
+    let look = [rng.random_range(0..assets.shirts.len()) as u8, pick_species(rng) as u8, rng.random()];
+    let e = commands.spawn((tf, Visibility::default(), Critter { look, clip: WALK, speed: 0.0 }, extra)).id();
+    dress(commands, assets, e, look);
+    e
+}
+
+/// Hangs the animal model `look` describes under `e`.
+fn dress(commands: &mut Commands, assets: &PedAssets, e: Entity, look: [u8; 3]) {
+    let species = look[1] as usize % SPECIES.len();
+    let shirt = assets.shirts[look[0] as usize % assets.shirts.len()].clone();
+    let scale = 1.0 + SPECIES[species].2 * (look[2] as f32 / 127.5 - 1.0);
+    let scene = assets.animals[species].scene.clone();
+    commands.entity(e).with_children(|c| {
+        c.spawn((
+            WorldAssetRoot(scene),
+            // Feet on the ground; the model faces +Z, the animal faces -Z.
+            Transform {
+                translation: Vec3::Y * -STAND_HEIGHT,
+                rotation: Quat::from_rotation_y(std::f32::consts::PI),
+                scale: Vec3::splat(scale),
+            },
+            Shirt(shirt),
+        ));
+    });
 }
 
 /// On an animal model's root: the shirt colour to dress it in once it has spawned.
@@ -261,6 +316,7 @@ impl Pedestrian {
 fn spawn_pedestrians(
     mut commands: Commands,
     mut shared: ResMut<Shared>,
+    settings: Res<crate::settings::Settings>,
     assets_server: Res<AssetServer>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -295,23 +351,65 @@ fn spawn_pedestrians(
         ]),
     };
 
-    let centre = IVec2::splat(BLOCKS / 2);
-    for id in 0..PED_COUNT as u16 {
-        // Crowd the middle of the city, where the player starts.
-        let block = loop {
-            let b = if rng.random_bool(0.75) {
-                centre + IVec2::new(rng.random_range(-4..4), rng.random_range(-4..4))
-            } else {
-                IVec2::new(rng.random_range(0..BLOCKS), rng.random_range(0..BLOCKS))
-            };
-            if block_in_grid(b) {
-                break b;
-            }
-        };
+    let count = density::count(density::PEDS, settings.density[density::PEDS]);
+    for id in 0..count as u16 {
+        let block = crowd_block(&mut rng);
         spawn_pedestrian(&mut commands, &assets, &mut rng, block, id);
     }
-    shared.next_ped = PED_COUNT as u16;
+    shared.next_ped = count as u16;
     commands.insert_resource(assets);
+}
+
+/// A block to put someone on, crowding the middle of the city, where the player starts.
+fn crowd_block(rng: &mut impl Rng) -> IVec2 {
+    let centre = IVec2::splat(BLOCKS / 2);
+    loop {
+        let b = if rng.random_bool(0.75) {
+            centre + IVec2::new(rng.random_range(-4..4), rng.random_range(-4..4))
+        } else {
+            IVec2::new(rng.random_range(0..BLOCKS), rng.random_range(0..BLOCKS))
+        };
+        if block_in_grid(b) {
+            return b;
+        }
+    }
+}
+
+/// The host: brings people in or sends them away when the density changes (see
+/// density.rs). Those leaving are the ones walking furthest from any player; followers
+/// drop them when the host stops mentioning them.
+fn keep_peds(
+    mut commands: Commands,
+    density: Res<density::Density>,
+    mut shared: ResMut<Shared>,
+    assets: Res<PedAssets>,
+    peds: Query<(Entity, &Pedestrian, &Transform), Without<crate::chat::Chatting>>,
+    chatting: Query<(), (With<Pedestrian>, With<crate::chat::Chatting>)>,
+    player: Single<&Transform, (With<Player>, Without<Pedestrian>)>,
+    remotes: Query<&Transform, (With<RemotePlayer>, Without<Pedestrian>, Without<Player>)>,
+) {
+    let want = density.count(density::PEDS);
+    let have = peds.iter().count() + chatting.iter().count();
+    if have < want {
+        let mut rng = rand::rng();
+        for _ in 0..(want - have).min(KEEP_PER_FRAME) {
+            let id = shared.new_ped_id();
+            let block = crowd_block(&mut rng);
+            spawn_pedestrian(&mut commands, &assets, &mut rng, block, id);
+        }
+    } else if have > want {
+        let players: Vec<Vec3> = std::iter::once(player.translation).chain(remotes.iter().map(|t| t.translation)).collect();
+        let nearest = |p: Vec3| players.iter().map(|q| q.distance_squared(p)).fold(f32::MAX, f32::min);
+        let mut walking: Vec<(f32, Entity)> = peds
+            .iter()
+            .filter(|(_, p, _)| matches!(p.state, PedState::Walking))
+            .map(|(e, _, tf)| (nearest(tf.translation), e))
+            .collect();
+        walking.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, e) in walking.into_iter().take((have - want).min(KEEP_PER_FRAME)) {
+            commands.entity(e).despawn();
+        }
+    }
 }
 
 /// Spawns someone walking somewhere on the sidewalk around `block`.
@@ -351,25 +449,9 @@ fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl 
 
 /// Spawns `ped`, as `ped.look` says: species, size and shirt.
 fn spawn_pedestrian_entity(commands: &mut Commands, assets: &PedAssets, ped: Pedestrian, tf: Transform) {
-    let shirt = assets.shirts[ped.look[0] as usize % assets.shirts.len()].clone();
-    let (_, _, size_jitter) = SPECIES[ped.species()];
-    let scale = 1.0 + size_jitter * (ped.look[2] as f32 / 127.5 - 1.0);
-    let scene = assets.animals[ped.species()].scene.clone();
-
-    commands
-        .spawn((tf, Visibility::default(), ped))
-        .with_children(|c| {
-            c.spawn((
-                WorldAssetRoot(scene),
-                // Feet on the ground; the model faces +Z, the pedestrian faces -Z.
-                Transform {
-                    translation: Vec3::Y * -STAND_HEIGHT,
-                    rotation: Quat::from_rotation_y(std::f32::consts::PI),
-                    scale: Vec3::splat(scale),
-                },
-                Shirt(shirt),
-            ));
-        });
+    let look = ped.look;
+    let e = commands.spawn((tf, Visibility::default(), ped)).id();
+    dress(commands, assets, e, look);
 }
 
 fn pick_species(rng: &mut impl Rng) -> usize {
@@ -431,12 +513,16 @@ fn attach_anims(
     players: Query<Entity, (With<AnimationPlayer>, Without<PedAnim>, Without<crate::anim::PipAnimator>)>,
     parents: Query<&ChildOf>,
     peds: Query<&Pedestrian>,
+    critters: Query<&Critter>,
 ) {
     for e in &players {
-        let Some((owner, ped)) = parents.iter_ancestors(e).find_map(|a| peds.get(a).ok().map(|p| (a, p))) else {
+        let species = |a: Entity| {
+            peds.get(a).map(|p| p.species()).or_else(|_| critters.get(a).map(|c| c.look[1] as usize % SPECIES.len())).ok()
+        };
+        let Some((owner, species)) = parents.iter_ancestors(e).find_map(|a| species(a).map(|s| (a, s))) else {
             continue;
         };
-        let animal = &assets.animals[ped.species()];
+        let animal = &assets.animals[species];
         let Some(graph) = animal.graph.clone().filter(|_| !animal.nodes.is_empty()) else {
             continue;
         };
@@ -453,10 +539,25 @@ fn attach_anims(
 fn animate(
     assets: Res<PedAssets>,
     peds: Query<(&Pedestrian, Has<crate::chat::Chatting>)>,
+    critters: Query<&Critter>,
     mut players: Query<(&mut PedAnim, &mut AnimationPlayer, &mut AnimationTransitions)>,
 ) {
     for (mut anim, mut player, mut transitions) in &mut players {
         let Ok((ped, chatting)) = peds.get(anim.ped) else {
+            // Someone else's animal: they choose.
+            if let Ok(c) = critters.get(anim.ped) {
+                let species = c.look[1] as usize % SPECIES.len();
+                let Some(&node) = assets.animals[species].nodes.get(c.clip) else {
+                    continue;
+                };
+                if anim.playing != Some(c.clip) {
+                    transitions.play(&mut player, node, FADE).repeat();
+                    anim.playing = Some(c.clip);
+                }
+                if let Some(active) = player.animation_mut(node) {
+                    active.set_speed(c.speed);
+                }
+            }
             continue;
         };
         let (clip, speed) = match ped.state {

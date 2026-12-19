@@ -235,7 +235,8 @@ fn leaves(
     let mut rng = rand::rng();
     let chance = LEAVES_PER_TREE * time.delta_secs();
     for &(base, h) in &trees.0 {
-        if base.distance_squared(camera.translation) > LEAF_RANGE * LEAF_RANGE || !rng.random_bool(chance.min(1.0) as f64) {
+        // (Not from broken ones.)
+        if h <= 0.0 || base.distance_squared(camera.translation) > LEAF_RANGE * LEAF_RANGE || !rng.random_bool(chance.min(1.0) as f64) {
             continue;
         }
         let at = base + Vec3::Y * h * 0.7 + random_in_ball(&mut rng, h * 0.3);

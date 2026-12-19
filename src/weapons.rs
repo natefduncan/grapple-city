@@ -49,6 +49,7 @@ pub struct WeaponsPlugin;
 impl Plugin for WeaponsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Launcher>()
+            .add_message::<Boom>()
             .init_resource::<Blasts>()
             .init_resource::<BlastStats>()
             .init_resource::<Shake>()
@@ -77,6 +78,16 @@ pub(crate) struct Launcher {
 /// you, as well as when it hits something.
 #[derive(Component)]
 pub struct Hunter;
+
+/// An explosion, for anything that wants to react: those happening now (`live`), and
+/// old ones from other players' damage logs being caught up on quietly (see
+/// `replay_damage`). `radius` is how far it carves into buildings.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct Boom {
+    pub at: Vec3,
+    pub radius: f32,
+    pub live: bool,
+}
 
 /// Explosions to apply this frame.
 #[derive(Resource, Default)]
@@ -285,6 +296,7 @@ pub(crate) fn fly_rockets(
     peds: Query<&Transform, (With<Pedestrian>, Without<Rocket>)>,
     remotes: Query<&Transform, (With<RemotePlayer>, Without<Rocket>, Without<Pedestrian>)>,
     riding: Res<crate::vehicles::Riding>,
+    trees: Res<crate::foliage::TreeSpots>,
     player: Single<&Transform, (With<Player>, Without<Rocket>, Without<Pedestrian>, Without<RemotePlayer>)>,
 ) {
     let dt = time.delta_secs().min(0.1);
@@ -318,6 +330,12 @@ pub(crate) fn fly_rockets(
         for p in &peds {
             let (t, d) = segment_closest(from, dir, len, p.translation);
             if d < 0.6 {
+                consider(t);
+            }
+        }
+        for (centre, radius) in trees.canopies_near(from + step * 0.5, len * 0.5) {
+            let (t, d) = segment_closest(from, dir, len, centre);
+            if d < radius {
                 consider(t);
             }
         }
@@ -373,6 +391,7 @@ pub(crate) fn explode(
     (mut impacts, mut car_hits, mut knocked, mut shake, mut juice): (ResMut<Impacts>, ResMut<CarHits>, ResMut<KnockCount>, ResMut<Shake>, ResMut<crate::juice::Juice>),
     (cars, fx, debris_assets): (Res<CarColliders>, Res<FxAssets>, Res<DebrisAssets>),
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut booms: MessageWriter<Boom>,
     mut rubble: Local<HashMap<[u8; 3], Handle<StandardMaterial>>>,
     player: Single<(&mut Player, &Transform, &Injuries)>,
     mut peds: Query<(&mut Pedestrian, &Transform), Without<Player>>,
@@ -410,6 +429,7 @@ pub(crate) fn explode(
 
         // Buildings.
         let damage = city.blast(at, CARVE_RADIUS);
+        booms.write(Boom { at, radius: CARVE_RADIUS, live: true });
         crate::ground::dig(at, CARVE_RADIUS);
         if let Some(c) = damage.material {
             let m = material(c, &mut materials);
@@ -613,6 +633,7 @@ fn replay_damage(
     mut inbox: ResMut<DamageInbox>,
     mut grapple: ResMut<Grapple>,
     mut grapple2: ResMut<crate::web2::Grapple2>,
+    mut booms: MessageWriter<Boom>,
 ) {
     if inbox.0.is_empty() {
         return;
@@ -628,6 +649,7 @@ fn replay_damage(
         }
         city.blast(at, radius);
         crate::ground::dig(at, radius);
+        booms.write(Boom { at, radius, live: false });
         applied = true;
         done += 1;
     }

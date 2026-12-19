@@ -3,7 +3,7 @@
 
 use bevy::prelude::*;
 
-use crate::shadows::ShadowQuality;
+use crate::{density::KINDS, shadows::ShadowQuality};
 
 /// Off / Low / Medium / High, for the graphics settings (the same scale as shadows).
 pub type Level = ShadowQuality;
@@ -50,6 +50,9 @@ pub struct Settings {
     /// with them off). Not saved themselves.
     pub ssao_saved: bool,
     pub bloom_saved: bool,
+    /// How many birds, planes, pedestrians and cars, in percent (see density.rs). The
+    /// host's count in multiplayer.
+    pub density: [u16; 4],
 }
 
 impl Default for Settings {
@@ -69,6 +72,7 @@ impl Default for Settings {
             clouds: true,
             ssao_saved: false,
             bloom_saved: false,
+            density: [100; 4],
         }
     }
 }
@@ -117,13 +121,17 @@ impl Settings {
                         self.shadows_saved = true;
                     }
                 }
-                _ => {}
+                k => {
+                    if let (Some(i), Some(v)) = (KINDS.iter().position(|kind| kind.key == k), num) {
+                        self.density[i] = (v.round().max(0.0) as u16).min(KINDS[i].max_pct);
+                    }
+                }
             }
         }
     }
 
     fn to_text(&self) -> String {
-        format!(
+        let mut text = format!(
             "mouse_sens = {}\npad_look = {}\ninvert_y = {}\nfov = {}\nshadows = {}\nssao = {}\nbloom = {}\nclouds = {}\nvoices = {}\nchat_model = {}\nopenrouter_key = {}\n",
             self.mouse_sens,
             self.pad_look,
@@ -136,7 +144,11 @@ impl Settings {
             self.voices,
             self.chat_model,
             self.openrouter_key,
-        )
+        );
+        for (kind, pct) in KINDS.iter().zip(self.density) {
+            text += &format!("{} = {pct}\n", kind.key);
+        }
+        text
     }
 }
 
@@ -178,13 +190,15 @@ mod tests {
             clouds: false,
             ssao_saved: true,
             bloom_saved: true,
+            density: [30, 250, 0, 200],
         };
         let mut back = Settings::default();
         back.parse(&format!("# a comment\nnonsense\nfov = banana\n{}", s.to_text()));
         assert_eq!(back, s);
         let mut clamped = Settings::default();
-        clamped.parse("mouse_sens = 999\nfov = NaN");
+        clamped.parse("mouse_sens = 999\nfov = NaN\nped_density = 5000\ncar_density = -3");
         assert_eq!(clamped.mouse_sens, 5.0);
         assert_eq!(clamped.fov, 70.0);
+        assert_eq!(clamped.density, [100, 100, 200, 0]);
     }
 }

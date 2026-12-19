@@ -53,6 +53,31 @@ pub struct City {
     pub damage: DamageLog,
 }
 
+/// The inside of one storey of a building (see interiors.rs).
+#[derive(Clone, Debug)]
+pub struct FloorPlan {
+    /// Inside the walls, at floor level (x, z).
+    pub min: Vec2,
+    pub max: Vec2,
+    /// The floor's top surface, and the underside of the ceiling.
+    pub y: f32,
+    pub ceiling: f32,
+    /// A shop at street level, rather than offices.
+    pub shop: bool,
+}
+
+/// The inside of one building box, once its lot is voxels.
+#[derive(Clone, Debug)]
+pub struct BuildingPlan {
+    pub lot: usize,
+    pub building: usize,
+    /// The building's outside.
+    pub min: Vec3,
+    pub max: Vec3,
+    /// Its storeys, from the bottom up.
+    pub floors: Vec<FloorPlan>,
+}
+
 /// Every blast that has damaged the city: (where, radius), in the order applied here.
 #[derive(Default)]
 pub struct DamageLog {
@@ -70,7 +95,7 @@ impl DamageLog {
         self.seen.contains(&Self::key(at, radius))
     }
 
-    fn record(&mut self, at: Vec3, radius: f32) {
+    pub(crate) fn record(&mut self, at: Vec3, radius: f32) {
         let key = Self::key(at, radius);
         if self.seen.insert(key) {
             self.blasts.push((at, radius));
@@ -140,6 +165,77 @@ impl City {
     /// Whether there's anything solid within `eps` of `p`.
     pub fn solid_near(&self, p: Vec3, eps: f32) -> bool {
         self.boxes_near(p).any(|&(min, max)| p.clamp(min, max).distance_squared(p) <= eps * eps)
+    }
+
+    /// The lot (block) containing `p`, if it's in the city.
+    pub fn lot_at(&self, p: Vec3) -> Option<usize> {
+        let b = streets::block_at(p);
+        streets::block_in_grid(b).then_some((b.x * BLOCKS + b.y) as usize)
+    }
+
+    /// The lots within `reach` of `p` (sideways).
+    pub fn lots_near(&self, p: Vec3, reach: f32) -> Vec<usize> {
+        let lo = streets::block_at(p - Vec3::splat(reach));
+        let hi = streets::block_at(p + Vec3::splat(reach));
+        let mut out = Vec::new();
+        for bx in lo.x..=hi.x {
+            for bz in lo.y..=hi.y {
+                if streets::block_in_grid(IVec2::new(bx, bz)) {
+                    out.push((bx * BLOCKS + bz) as usize);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `p` is inside solid building: a voxel of a damaged lot, or one of an
+    /// intact lot's boxes.
+    pub fn solid_at(&self, p: Vec3) -> bool {
+        let Some(i) = self.lot_at(p) else {
+            return false;
+        };
+        match &self.lots[i].grid {
+            Some(grid) => grid.get(grid.cell_of(p)) != 0,
+            None => self.cells[i].iter().any(|&(min, max)| p.cmpge(min).all() && p.cmplt(max).all()),
+        }
+    }
+
+    /// The insides of a voxel lot's buildings, storey by storey (none if it's intact).
+    pub fn plans(&self, lot: usize) -> Vec<BuildingPlan> {
+        let Some(l) = self.lots.get(lot) else {
+            return Vec::new();
+        };
+        let Some(grid) = &l.grid else {
+            return Vec::new();
+        };
+        l.buildings
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                // The same cells `Grid::fill_box` filled: a skin of one voxel, and slabs.
+                let (lo, hi) = grid.cells_in(b.min, b.max);
+                let inner_min = grid.corner(lo + IVec3::ONE);
+                let inner_max = grid.corner(hi - IVec3::ONE);
+                let slabs: Vec<i32> = b.floor_heights().iter().map(|&y| grid.cell_of(Vec3::new(b.min.x, y, b.min.z)).y).collect();
+                let mut floors = Vec::new();
+                let mut bottom = lo.y;
+                for (k, &slab) in slabs.iter().chain(std::iter::once(&(hi.y - 1))).enumerate() {
+                    let y = grid.corner(IVec3::new(0, bottom + 1, 0)).y;
+                    let ceiling = grid.corner(IVec3::new(0, slab, 0)).y;
+                    if ceiling - y > 2.0 {
+                        floors.push(FloorPlan {
+                            min: inner_min.xz(),
+                            max: inner_max.xz(),
+                            y,
+                            ceiling,
+                            shop: b.shop && k == 0,
+                        });
+                    }
+                    bottom = slab;
+                }
+                BuildingPlan { lot, building: i, min: b.min, max: b.max, floors }
+            })
+            .collect()
     }
 
     /// Blows a hole of about `radius` around `at` in any building it reaches, and drops
@@ -867,6 +963,12 @@ pub fn setup_city(
     ));
 }
 
+/// The city as every game builds it, for tests elsewhere.
+#[cfg(test)]
+pub(crate) fn test_city() -> City {
+    City::new(generate().1)
+}
+
 /// Lays out the city: the street-level mesh, and every block's buildings.
 fn generate() -> (crate::ground::GroundSpec, Vec<Lot>) {
     // `rng` decides the layout, which every peer must agree on: don't change what it's
@@ -1100,6 +1202,30 @@ mod tests {
             let size: f32 = damage.fallen.iter().map(|f| f.1.powi(3)).sum();
             assert!(size < 10.0, "{size} m3 fell after the blast at {y}, {z}");
         }
+    }
+
+    #[test]
+    fn floor_plans_sit_on_the_slabs() {
+        let mut city = City::new(generate().1);
+        let at = Vec3::new(38.0, 7.0, -30.5);
+        city.blast(at, 3.5);
+        let lot = city.lot_at(at).unwrap();
+        let plans = city.plans(lot);
+        assert!(!plans.is_empty());
+        for plan in &plans {
+            assert!(!plan.floors.is_empty(), "{plan:?}");
+            for f in &plan.floors {
+                assert!(f.ceiling - f.y > 2.0 && f.ceiling <= plan.max.y);
+                // Somewhere in the middle of the floor, away from any hole.
+                let p = Vec3::new(f.min.x + 1.2, f.y, f.max.y - 1.2);
+                assert!(city.solid_at(p - Vec3::Y * 0.25), "no floor under {p}");
+                assert!(!city.solid_at(p + Vec3::Y * 1.0), "solid above the floor at {p}");
+                assert!(city.solid_at(Vec3::new(p.x, f.ceiling + 0.25, p.z)), "no ceiling over {p}");
+            }
+            assert!(plan.floors.windows(2).all(|w| w[0].ceiling < w[1].y));
+        }
+        // Intact lots have no plans.
+        assert!(city.plans(city.lot_at(Vec3::new(-60.0, 5.0, -60.0)).unwrap()).is_empty());
     }
 
     #[test]
