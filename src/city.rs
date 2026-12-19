@@ -47,6 +47,9 @@ pub struct City {
     /// The boxes in each block cell (x * BLOCKS + z).
     cells: Vec<Vec<(Vec3, Vec3)>>,
     lots: Vec<Lot>,
+    /// Static landscape structures, indexed by the same grid as the city.
+    landmarks: HashMap<IVec2, Vec<(Vec3, Vec3)>>,
+    landmark_boxes: Vec<(Vec3, Vec3)>,
     /// Blocks whose meshes are out of date.
     dirty: Vec<usize>,
     /// Every blast that has reached a building.
@@ -137,7 +140,7 @@ pub struct Damage {
 impl City {
     fn new(lots: Vec<Lot>) -> Self {
         let cells = lots.iter().map(Lot::collision_boxes).collect();
-        let mut city = Self { boxes: Vec::new(), cells, lots, dirty: Vec::new(), damage: DamageLog::default() };
+        let mut city = Self { boxes: Vec::new(), cells, lots, landmarks: HashMap::new(), landmark_boxes: Vec::new(), dirty: Vec::new(), damage: DamageLog::default() };
         city.boxes = city.cells.concat();
         city
     }
@@ -151,13 +154,25 @@ impl City {
         } else {
             &[]
         };
-        cell.iter()
+        cell.iter().chain(self.landmarks.get(&b).into_iter().flatten())
+    }
+
+    pub(crate) fn add_landmark_box(&mut self, min: Vec3, max: Vec3) {
+        self.boxes.push((min, max));
+        self.landmark_boxes.push((min, max));
+        let lo = streets::block_at(min - Vec3::splat(2.0));
+        let hi = streets::block_at(max + Vec3::splat(2.0));
+        for x in lo.x..=hi.x {
+            for z in lo.y..=hi.y {
+                self.landmarks.entry(IVec2::new(x, z)).or_default().push((min, max));
+            }
+        }
     }
 
     /// The blocks with no buildings on them: parks (and the open block you start in).
     pub fn parks(&self) -> Vec<IVec2> {
         (0..BLOCKS * BLOCKS)
-            .filter(|&i| self.lots[i as usize].parts.is_empty())
+            .filter(|&i| i / BLOCKS != crate::regions::RIVER_BLOCK && self.lots[i as usize].parts.is_empty())
             .map(|i| IVec2::new(i / BLOCKS, i % BLOCKS))
             .collect()
     }
@@ -273,6 +288,7 @@ impl City {
         }
         if !damage.fallen.is_empty() || damage.material.is_some() {
             self.boxes = self.cells.concat();
+            self.boxes.extend_from_slice(&self.landmark_boxes);
         }
         damage
     }
@@ -293,6 +309,7 @@ pub fn raycast(city: &City, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f3
     city.boxes
         .iter()
         .filter_map(|&(min, max)| ray_aabb(origin, dir, min, max))
+        .chain(crate::regions::raycast_terrain(origin, dir, max_dist))
         .filter(|&t| t <= max_dist)
         .min_by(f32::total_cmp)
 }
@@ -676,6 +693,17 @@ impl CityMesh {
         self.quad_uv(corners, normal, colors, [[0.0; 2]; 4]);
     }
 
+    pub(crate) fn triangle(&mut self, corners: [Vec3; 3], normal: Vec3, colors: [Vec3; 3]) {
+        let base = self.pos.len() as u32;
+        for (p, col) in corners.into_iter().zip(colors) {
+            self.pos.push(p.to_array());
+            self.nor.push(normal.to_array());
+            self.col.push(col.extend(1.0).to_array());
+            self.uv.push([0.0; 2]);
+        }
+        self.idx.extend([base, base + 1, base + 2]);
+    }
+
     fn quad_uv(&mut self, corners: [Vec3; 4], normal: Vec3, colors: [Vec3; 4], uvs: [[f32; 2]; 4]) {
         let base = self.pos.len() as u32;
         for ((c, col), uv) in corners.iter().zip(colors).zip(uvs) {
@@ -724,7 +752,7 @@ impl CityMesh {
     }
 
     /// Adds the five visible faces of a box (no bottom).
-    fn cuboid(&mut self, min: Vec3, max: Vec3, color: Vec3) {
+    pub(crate) fn cuboid(&mut self, min: Vec3, max: Vec3, color: Vec3) {
         for (n, t, a, w) in box_sides(min, max) {
             self.wall(a, t, n, w, min.y, max.y, color, |_| [0.0; 2]);
         }
@@ -732,7 +760,7 @@ impl CityMesh {
     }
 
     /// A box seen from below too: ledges and cornices that stick out from a wall.
-    fn ledge(&mut self, min: Vec3, max: Vec3, color: Vec3) {
+    pub(crate) fn ledge(&mut self, min: Vec3, max: Vec3, color: Vec3) {
         self.cuboid(min, max, color);
         let c = color * face_shade(Vec3::NEG_Y) * ground_ao(min.y);
         let y = min.y;
@@ -990,8 +1018,15 @@ fn generate() -> (crate::ground::GroundSpec, Vec<Lot>) {
     let roof = Vec3::new(0.30, 0.30, 0.32);
     let park = Vec3::new(0.33, 0.55, 0.28);
 
-    let g = BLOCKS as f32 * BLOCK_SIZE * 3.0;
-    ground.flat(-g, -g, g, g, 0.0, Vec3::splat(0.26));
+    let g = crate::regions::CITY_MARGIN;
+    let left = crate::regions::RIVER_X - crate::regions::RIVER_HALF;
+    let right = crate::regions::RIVER_X + crate::regions::RIVER_HALF;
+    ground.flat(-g, -g, left, g, 0.0, Vec3::splat(0.26));
+    ground.flat(right, -g, g, g, 0.0, Vec3::splat(0.26));
+    for i in 0..=BLOCKS {
+        let z = streets::street_line(i);
+        ground.flat(left, z - STREET * 0.5, right, z + STREET * 0.5, 0.0, Vec3::splat(0.26));
+    }
     add_street_markings(&mut ground);
 
     let lot = BLOCK_SIZE - STREET;
@@ -1010,18 +1045,31 @@ fn generate() -> (crate::ground::GroundSpec, Vec<Lot>) {
             // Sidewalk slab under every block, with a paler kerb along its edge.
             let sw = streets::SIDEWALK_WIDTH;
             let sh = streets::SIDEWALK_HEIGHT;
-            ground.cuboid(Vec3::new(x0 - sw, 0.0, z0 - sw), Vec3::new(x0 + lot + sw, sh, z0 + lot + sw), Vec3::splat(0.55));
-            let kerb = Vec3::splat(0.75) * ground_ao(sh);
-            let (lo, hi, k, y) = (Vec2::new(x0 - sw, z0 - sw), Vec2::new(x0 + lot + sw, z0 + lot + sw), 0.3, sh + 0.005);
-            ground.flat(lo.x, lo.y, hi.x, lo.y + k, y, kerb);
-            ground.flat(lo.x, hi.y - k, hi.x, hi.y, y, kerb);
-            ground.flat(lo.x, lo.y + k, lo.x + k, hi.y - k, y, kerb);
-            ground.flat(hi.x - k, lo.y + k, hi.x, hi.y - k, y, kerb);
+            let canal = bx == crate::regions::RIVER_BLOCK;
+            if canal {
+                // Sidewalks continue along both banks and across each bridge.
+                for (a, b) in [(x0 - sw, left), (right, x0 + lot + sw)] {
+                    ground.cuboid(Vec3::new(a, 0.0, z0 - sw), Vec3::new(b, sh, z0 + lot + sw), Vec3::splat(0.55));
+                }
+                for (a, b) in [(z0 - sw, z0), (z0 + lot, z0 + lot + sw)] {
+                    ground.cuboid(Vec3::new(left, 0.0, a), Vec3::new(right, sh, b), Vec3::splat(0.55));
+                }
+            } else {
+                ground.cuboid(Vec3::new(x0 - sw, 0.0, z0 - sw), Vec3::new(x0 + lot + sw, sh, z0 + lot + sw), Vec3::splat(0.55));
+                let kerb = Vec3::splat(0.75) * ground_ao(sh);
+                let (lo, hi, k, y) = (Vec2::new(x0 - sw, z0 - sw), Vec2::new(x0 + lot + sw, z0 + lot + sw), 0.3, sh + 0.005);
+                ground.flat(lo.x, lo.y, hi.x, lo.y + k, y, kerb);
+                ground.flat(lo.x, hi.y - k, hi.x, hi.y, y, kerb);
+                ground.flat(lo.x, lo.y + k, lo.x + k, hi.y - k, y, kerb);
+                ground.flat(hi.x - k, lo.y + k, hi.x, hi.y - k, y, kerb);
+            }
 
             // Leave the spawn block open, and the occasional park.
             let is_spawn = bx == BLOCKS / 2 && bz == BLOCKS / 2;
             if is_spawn || rng.random_bool(0.06) {
-                ground.cuboid(Vec3::new(x0, 0.0, z0), Vec3::new(x0 + lot, 0.2, z0 + lot), park);
+                if !canal {
+                    ground.cuboid(Vec3::new(x0, 0.0, z0), Vec3::new(x0 + lot, 0.2, z0 + lot), park);
+                }
                 lots.push(here);
                 continue;
             }
@@ -1123,6 +1171,12 @@ fn generate() -> (crate::ground::GroundSpec, Vec<Lot>) {
                         here.decor.push(Decor::WaterTower(at));
                     }
                 }
+            }
+            // Consume the same random choices as before so the remaining city stays put.
+            if canal {
+                here.buildings.clear();
+                here.parts.clear();
+                here.decor.clear();
             }
             lots.push(here);
         }

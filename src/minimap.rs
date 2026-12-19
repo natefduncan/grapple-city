@@ -9,13 +9,13 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
-use crate::{city::City, net::RemotePlayer, streets, Player, BLOCKS, BLOCK_SIZE};
+use crate::{city::City, net::RemotePlayer, streets, Player};
 
 /// The map's size on screen and in texels.
-const SIZE: f32 = 190.0;
-const TEXELS: u32 = 256;
+const SIZE: f32 = 230.0;
+const TEXELS: u32 = 512;
 /// How much of the world it shows, edge to edge (the whole city plus a margin).
-const SPAN: f32 = BLOCKS as f32 * BLOCK_SIZE + 60.0;
+const SPAN: f32 = crate::regions::MAP_SPAN;
 
 /// Something else to show on the map, as a dot of this colour and size (px).
 #[derive(Component, Clone, Copy)]
@@ -62,8 +62,8 @@ fn setup_minimap(mut commands: Commands, city: Res<City>, mut images: ResMut<Ass
                 && p.z >= lot.y
                 && p.x <= lot.x + streets::LOT
                 && p.z <= lot.y + streets::LOT;
-            let color: [u8; 4] = if !inside {
-                [70, 95, 60, 255]
+            let color: [u8; 4] = if !inside || crate::regions::in_canal(p.xz()) {
+                crate::regions::map_color(p.xz())
             } else if !in_lot {
                 [48, 50, 56, 255]
             } else if parks.contains(&b) {
@@ -98,7 +98,25 @@ fn setup_minimap(mut commands: Commands, city: Res<City>, mut images: ResMut<Ass
         BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.6)),
         ImageNode::new(handle).with_color(Color::srgba(1.0, 1.0, 1.0, 0.85)),
         Pickable::IGNORE,
-    ));
+    )).with_children(|parent| {
+        for (label, location) in [
+            ("Ski resort", Vec3::new(-735.0, 0.0, -875.0)),
+            ("Forest lake", Vec3::new(110.0, 0.0, -820.0)),
+            ("Airport", Vec3::new(740.0, 0.0, -335.0)),
+            ("Motocross", Vec3::new(-610.0, 0.0, 395.0)),
+            ("Beach", Vec3::new(-180.0, 0.0, 815.0)),
+        ] {
+            let at = to_map(location);
+            parent.spawn((
+                Node { position_type: PositionType::Absolute, left: Val::Px(at.x - 28.0), top: Val::Px(at.y), width: Val::Px(56.0), justify_content: JustifyContent::Center, ..default() },
+                Text::new(label),
+                TextFont { font_size: FontSize::Px(10.0), ..default() },
+                TextColor(Color::WHITE),
+                TextShadow::default(),
+                Pickable::IGNORE,
+            ));
+        }
+    });
 }
 
 /// Gives every player, and everything with a `MapDot`, a dot.

@@ -72,7 +72,9 @@ cargo test
 | W A S D      | Run, steer in the air, pump your swing                        |
 | Shift        | Sprint                                                        |
 | Space        | Jump; wall jump while wall running                            |
-| F or middle mouse | Fire the bazooka (works while swinging)                  |
+| F or middle mouse | Use your weapon: fire, throw or swing (hold for the machine gun) |
+| Tab (hold)        | Weapon wheel: move the mouse to a weapon, let go of Tab   |
+| 1–7 / mouse wheel | Pick a weapon                                             |
 | G            | Get into (steal) a car or plane, or get out                   |
 | R            | Respawn                                                       |
 | T            | Talk to the nearest pedestrian (see Pedestrian voices)        |
@@ -95,7 +97,8 @@ capture is needed.
 | Circle       | Reel the rope in                                              |
 | Cross (X)    | Jump; wall jump; let go of the rope in the air                |
 | L1 or L3     | Sprint                                                        |
-| R1           | Fire the bazooka                                              |
+| R1           | Use your weapon (hold for the machine gun)                    |
+| R3           | Weapon wheel: push the right stick at a weapon, let it go     |
 | Square       | Get into (steal) a car or plane, or get out                   |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
@@ -124,7 +127,7 @@ lost limbs still pop up during play.
 ### Density
 
 The **Birds**, **Planes**, **Pedestrians** and **Cars** sliders set how many of each the
-city has, as a percentage of the usual 180 birds, 2 planes, 600 pedestrians and 120
+city has, as a percentage of the usual 180 birds, 4 planes, 600 pedestrians and 120
 cars, in 10% steps: birds up to 300%, planes 400%, pedestrians 200% and cars 250%. Turn
 one down and the ones furthest from any player leave; turn it up and more turn up
 (`src/density.rs`).
@@ -268,9 +271,9 @@ each collection to `assets/cars/<car>.glb`.
 
 ## Around the city
 
-- **Minimap** (top right): streets, buildings and parks, with a dot for you (white), other
-  players (orange), planes (blue), parked planes, and the police (blue cops, a red
-  helicopter).
+- **Minimap** (top right): the expanded map, including the airport, ski resort,
+  forest lake, motocross track and beach. Dots show you (white), other players (orange),
+  planes and boats (blue), parked planes, and the police (blue cops, a red helicopter).
 - **Respawning** puts you at one of ten street corners around the city, chosen at random.
 - **Parks** have low-poly trees, bushes and grass, made in code (`foliage.rs`). Trees
   can be destroyed: an explosion near one, a rocket into its leaves, or crashing through
@@ -283,15 +286,20 @@ each collection to `assets/cars/<car>.glb`.
 - **Birds** (`birds.rs`): 180 birds in six flocks, flying by the boids rules, steering
   clear of buildings and the ground. Hook one and it dangles; fly into one and it bursts
   into feathers. More come in at the edge of the map to keep the numbers up.
-- **Planes** (`planes.rs`): up to two circle above the rooftops and turn back at the edge
-  of the map. You can hook one (it's heavy: mostly it takes you for a ride). A plane
-  that hits a building, the ground or the other one, or takes a rocket, blows up, and
-  another comes in at the edge a few seconds later.
+- **Planes** (`planes.rs`): two aircraft fly airport circuits with takeoffs, approaches,
+  landings and taxiing, while the others circle the rooftops. You can hook one (it's
+  heavy: mostly it takes you for a ride). A crashed plane or one hit by a rocket is
+  replaced after a few seconds.
+- **Countryside** (`regions.rs`): the airport is east of town, the snowy ski resort and
+  its moving chairlift are northwest, a forest surrounds the lake to the north, and
+  a motocross track with jumps and racing bikes lies to the west. The river runs from
+  the lake under the city's bridges to the southern beach and marina. Boats travel on
+  the lake, river and sea.
 
 ### Stealing cars and planes
 
-Press G (Square on a controller) next to a car, or one of the two planes parked just
-outside the city (east and west), to get in; press it again to get out. Cars: W/S drive
+Press G (Square on a controller) next to a car, or one of the six planes parked at the
+airport terminal east of the city, to get in; press it again to get out. Cars: W/S drive
 and brake, A/D steer, Space handbrake. Planes fly where the camera looks: W/S throttle,
 and they need speed to take off. Both webs and the bazooka still work from inside (the
 ropes pull on the vehicle). You can't be hurt inside; if the vehicle is wrecked you're
@@ -337,7 +345,7 @@ pieces that fall, settle, can be hooked and swung, and hurt whatever a fast one 
 redrawn with blocky dirt walls. Everything falls into the holes. Craters and the
 rubble's starting push come out the same in every player's game.
 
-Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `steal`, `police`,
+Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `arsenal`, `steal`, `police`,
 `crater`, `trees`, `interiors` and `density`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
 frame rate up, and what could come next.
 
@@ -374,6 +382,19 @@ Under WSL there is usually no audio device, so the game is silent there; use
   The blast knocks down or splatters people, wrecks cars, and throws you (and injures
   you if you're close, so don't fire at a wall you're hugging). You need at least one arm
   to fire; it reloads in under a second.
+- **The other weapons** (see `src/arsenal.rs`), picked from the weapon wheel:
+  - **Grenades** are thrown in an arc, bounce, and go off after a couple of seconds
+    with a rocket-sized blast.
+  - **Pistol:** one accurate shot each press. **Machine gun:** hold to fire; it sprays.
+  - **Shotgun:** a spray of pellets: brutal up close, weak further off.
+  - **Sniper rifle:** slow, but dead straight and a long way; one shot splatters a
+    person or wrecks a car.
+  - **Lightsaber:** swing at anything within reach: people come apart, cars are cut
+    open, walls and trees lose a slice. It knocks police rockets back the way they came.
+
+  Bullets knock people down (three hits and they come apart), dent and wreck cars, take
+  out the police and the helicopter, and cost other players limbs. Shots are shared, so
+  other players see your tracers, grenades and swings and get hurt by them.
 - **Grappling people and cars:** the hook catches people and cars as well as buildings.
   The rope then pulls on both ends, the lighter one more. People are lighter than you,
   so hooking someone yanks them off their feet; reel them in (right mouse / L2) or leap

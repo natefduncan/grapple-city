@@ -21,10 +21,10 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use crate::settings::Settings;
 
 const CLOUD_COUNT: usize = 51;
-/// Clouds spread over this far from the middle of the city (it's about 320 m to an edge).
-const SPREAD: f32 = 560.0;
-/// Heights of cloud bases: above the tallest towers (about 150 m).
-const ALTITUDE: (f32, f32) = (175.0, 250.0);
+/// Clouds spread over the expanded countryside as well as the city.
+const SPREAD: f32 = 1000.0;
+/// Heights of cloud bases: high enough to see most of the ski resort.
+const ALTITUDE: (f32, f32) = (265.0, 385.0);
 const WIND: Vec3 = Vec3::new(2.5, 0.0, 1.0);
 /// Fully gone this close to a cloud's edge, fully there from FADE_FAR out.
 const FADE_NEAR: f32 = 6.0;

@@ -65,10 +65,18 @@ pub enum Sfx {
     Crumble,
     CarCrunch,
     Wreck,
+    Pistol,
+    Shotgun,
+    MachineGun,
+    Sniper,
+    Clink,
+    SaberHum,
+    SaberSwing,
+    SaberHit,
 }
 
 impl Sfx {
-    const ALL: [Sfx; 20] = [
+    const ALL: [Sfx; 28] = [
         Sfx::Wind,
         Sfx::Reel,
         Sfx::RocketHiss,
@@ -89,12 +97,24 @@ impl Sfx {
         Sfx::Crumble,
         Sfx::CarCrunch,
         Sfx::Wreck,
+        Sfx::Pistol,
+        Sfx::Shotgun,
+        Sfx::MachineGun,
+        Sfx::Sniper,
+        Sfx::Clink,
+        Sfx::SaberHum,
+        Sfx::SaberSwing,
+        Sfx::SaberHit,
     ];
 
     /// How far away (m) a positional sound stays at full volume; beyond that it falls off
     /// with the square of the distance.
     fn reach(self) -> f32 {
         match self {
+            Sfx::Sniper => 60.0,
+            Sfx::Shotgun => 40.0,
+            Sfx::Pistol | Sfx::MachineGun => 30.0,
+            Sfx::Clink => 8.0,
             Sfx::Explosion => 40.0,
             Sfx::Crumble => 45.0,
             Sfx::Wreck => 25.0,
@@ -109,7 +129,8 @@ impl Sfx {
     fn wobble(self) -> f32 {
         match self {
             Sfx::Footstep => 0.12,
-            Sfx::Respawn | Sfx::Wind | Sfx::Reel | Sfx::RocketHiss => 0.0,
+            Sfx::Respawn | Sfx::Wind | Sfx::Reel | Sfx::RocketHiss | Sfx::SaberHum => 0.0,
+            Sfx::MachineGun | Sfx::Clink => 0.1,
             _ => 0.06,
         }
     }
@@ -137,6 +158,14 @@ impl Sfx {
             Sfx::Crumble => crumble(),
             Sfx::CarCrunch => car_crunch(),
             Sfx::Wreck => wreck(),
+            Sfx::Pistol => pistol(),
+            Sfx::Shotgun => shotgun(),
+            Sfx::MachineGun => machine_gun(),
+            Sfx::Sniper => sniper(),
+            Sfx::Clink => clink(),
+            Sfx::SaberHum => saber_hum(),
+            Sfx::SaberSwing => saber_swing(),
+            Sfx::SaberHit => saber_hit(),
         }
     }
 }
@@ -868,6 +897,102 @@ mod synth {
         })
     }
 
+    // ---------- guns and the lightsaber ----------
+
+    /// A sharp crack with a little body under it.
+    pub fn pistol() -> Vec<f32> {
+        let (mut n, mut lp, mut osc) = (Noise::new(211), Svf::default(), Osc::default());
+        render(0.4, |t| {
+            let x = n.next();
+            let crack = x * decay(t, 70.0);
+            let body = lp.low(x, sweep(t, 3000.0, 600.0, 20.0)) * decay(t, 14.0);
+            let thump = osc.run(sweep(t, 160.0, 60.0, 25.0)) * decay(t, 30.0);
+            crack * 1.2 + body * 2.5 + thump * 0.5
+        })
+    }
+
+    /// A big, wide boom.
+    pub fn shotgun() -> Vec<f32> {
+        let (mut n, mut lp, mut osc) = (Noise::new(223), Svf::default(), Osc::default());
+        render(0.75, |t| {
+            let x = n.next();
+            let crack = x * decay(t, 40.0);
+            let body = lp.low(x, sweep(t, 2500.0, 300.0, 9.0)) * swell(t, 0.003, 7.0);
+            let thump = osc.run(sweep(t, 110.0, 45.0, 12.0)) * decay(t, 12.0);
+            crack * 1.2 + body * 3.5 + thump * 0.7
+        })
+    }
+
+    /// One short, dry round; the machine gun plays it over and over.
+    pub fn machine_gun() -> Vec<f32> {
+        let (mut n, mut bp, mut osc) = (Noise::new(227), Svf::default(), Osc::default());
+        render(0.16, |t| {
+            let x = n.next();
+            let crack = x * decay(t, 90.0);
+            let body = bp.band(x, 1400.0, 1.2) * decay(t, 35.0);
+            let thump = osc.run(sweep(t, 140.0, 70.0, 40.0)) * decay(t, 40.0);
+            crack + body * 2.0 + thump * 0.5
+        })
+    }
+
+    /// A supersonic crack, then the report echoing off the buildings.
+    pub fn sniper() -> Vec<f32> {
+        let (mut n, mut lp, mut echo, mut osc) = (Noise::new(229), Svf::default(), Svf::default(), Osc::default());
+        render(1.8, |t| {
+            let x = n.next();
+            let crack = x * decay(t, 120.0) * 1.5;
+            let body = lp.low(x, sweep(t, 2200.0, 250.0, 6.0)) * swell(t, 0.002, 5.0) * 3.0;
+            let thump = osc.run(sweep(t, 90.0, 40.0, 8.0)) * decay(t, 9.0) * 0.6;
+            let late = |at: f32, k: f32| if t > at { k * decay(t - at, 6.0) } else { 0.0 };
+            let tail = echo.low(x, 700.0) * (late(0.22, 1.6) + late(0.5, 0.9));
+            crack + body + thump + tail
+        })
+    }
+
+    /// Metal on stone: a grenade bouncing, a rocket batted away.
+    pub fn clink() -> Vec<f32> {
+        let mut oscs = [Osc::default(), Osc::default(), Osc::default()];
+        let partials = [2400.0, 3720.0, 5310.0];
+        let (mut n, mut bp) = (Noise::new(233), Svf::default());
+        render(0.25, |t| {
+            let ring: f32 = partials.iter().zip(oscs.iter_mut()).enumerate().map(|(i, (f, o))| o.run(*f) * decay(t, 25.0 + 10.0 * i as f32)).sum();
+            ring * 0.4 + bp.band(n.next(), 3000.0, 1.0) * decay(t, 120.0)
+        })
+    }
+
+    /// A low electric hum with a slow beat in it.
+    pub fn saber_hum() -> Vec<f32> {
+        let (mut a, mut b, mut c, mut n, mut lp) = (Osc::default(), Osc::default(), Osc::default(), Noise::new(239), Svf::default());
+        render_loop(2.0, 0.5, |_| {
+            let hum = a.run(90.0) + b.run(91.0) * 0.8 + c.run(180.0) * 0.4;
+            hum * 0.5 + lp.low(n.next(), 400.0) * 0.4
+        })
+    }
+
+    /// The hum swooping past: up in pitch, then down, with a rush of air.
+    pub fn saber_swing() -> Vec<f32> {
+        let (mut a, mut b, mut n, mut bp) = (Osc::default(), Osc::default(), Noise::new(241), Svf::default());
+        render(0.45, |t| {
+            let bend = (t * std::f32::consts::PI / 0.45).sin();
+            let f = 90.0 + 70.0 * bend;
+            let hum = a.run(f) + b.run(f * 2.01) * 0.5;
+            let air = bp.band(n.next(), 900.0 + 2000.0 * bend, 2.0);
+            (hum * 0.6 + air * 1.2) * swell(t, 0.12, 5.0)
+        })
+    }
+
+    /// Sizzle and spit: the blade going through something.
+    pub fn saber_hit() -> Vec<f32> {
+        let (mut n, mut bp, mut c, mut osc) = (Noise::new(251), Svf::default(), Noise::new(257), Osc::default());
+        render(0.6, |t| {
+            let x = n.next();
+            let sizzle = bp.band(x, 4200.0, 1.5) * decay(t, 6.0);
+            let spit = if c.unit() > 0.995 { c.next() * 2.0 * decay(t, 4.0) } else { 0.0 };
+            let zap = osc.run(sweep(t, 400.0, 110.0, 10.0)) * decay(t, 8.0);
+            sizzle * 2.0 + spit + zap * 0.6
+        })
+    }
+
     #[cfg(test)]
     mod tests {
         use super::super::Sfx;
@@ -887,7 +1012,7 @@ mod synth {
 
         #[test]
         fn loops_join_up() {
-            for sfx in [Sfx::Wind, Sfx::RocketHiss, Sfx::Reel] {
+            for sfx in [Sfx::Wind, Sfx::RocketHiss, Sfx::Reel, Sfx::SaberHum] {
                 let s = sfx.render();
                 let jump = (s[0] - s[s.len() - 1]).abs();
                 assert!(jump < 0.1, "{sfx:?} clicks at the loop point ({jump})");
