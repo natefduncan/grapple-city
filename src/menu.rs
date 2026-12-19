@@ -54,7 +54,7 @@ impl Item {
             Item::InvertY => "Invert look up/down",
             Item::Fov => "Field of view",
             Item::Shadows => "Shadows",
-            Item::Ssao => "Ambient occlusion (SSAO)",
+            Item::Ssao => "Ambient occlusion",
             Item::Bloom => "Bloom",
             Item::Clouds => "Clouds",
             Item::Fullscreen => "Fullscreen",
@@ -130,6 +130,8 @@ fn build_menu(mut commands: Commands) {
                 height: Val::Percent(100.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                // Keep clear of the controls list at the top and the stats at the bottom.
+                padding: UiRect { top: Val::Px(72.0), bottom: Val::Px(52.0), ..default() },
                 ..default()
             },
             BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
@@ -142,7 +144,7 @@ fn build_menu(mut commands: Commands) {
                     flex_direction: FlexDirection::Column,
                     width: Val::Px(460.0),
                     padding: UiRect::all(Val::Px(22.0)),
-                    row_gap: Val::Px(6.0),
+                    row_gap: Val::Px(3.0),
                     border_radius: BorderRadius::all(Val::Px(10.0)),
                     ..default()
                 },
@@ -166,7 +168,7 @@ fn build_menu(mut commands: Commands) {
                             Node {
                                 justify_content: JustifyContent::SpaceBetween,
                                 align_items: AlignItems::Center,
-                                padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
                                 border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
