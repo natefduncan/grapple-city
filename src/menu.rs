@@ -5,6 +5,10 @@
 //! pick with Enter / Space or Cross, and back out with Esc or Circle. The mouse works too:
 //! point at a row, click the arrows to change a value, or click the row itself.
 //!
+//! Birds, Planes, Pedestrians and Cars are sliders for how many there are (see
+//! density.rs). In someone else's game the host's numbers count, so those rows show the
+//! host's and can't be changed.
+//!
 //! The chat model and OpenRouter key rows take typing: pick the row to start, type or
 //! paste (Ctrl+V), then Enter to keep it or Esc to cancel. Left and right on the chat
 //! model step through a few suggested models.
@@ -22,8 +26,10 @@ use bevy::{
 };
 
 use crate::{
+    density::{self, Density},
     pad::Pad,
     settings::{CHAT_MODELS, Settings},
+    world::Shared,
     MouseLook,
 };
 
@@ -39,13 +45,15 @@ enum Item {
     Bloom,
     Clouds,
     Fullscreen,
+    /// Birds, planes, pedestrians or cars (an index into density::KINDS).
+    Density(usize),
     Voices,
     ChatModel,
     ApiKey,
     Quit,
 }
 
-const ITEMS: [Item; 14] = [
+const ITEMS: [Item; 18] = [
     Item::Resume,
     Item::MouseSens,
     Item::PadLook,
@@ -56,6 +64,10 @@ const ITEMS: [Item; 14] = [
     Item::Bloom,
     Item::Clouds,
     Item::Fullscreen,
+    Item::Density(density::BIRDS),
+    Item::Density(density::PLANES),
+    Item::Density(density::PEDS),
+    Item::Density(density::CARS),
     Item::Voices,
     Item::ChatModel,
     Item::ApiKey,
@@ -75,6 +87,10 @@ impl Item {
             Item::Bloom => "Bloom",
             Item::Clouds => "Clouds",
             Item::Fullscreen => "Fullscreen",
+            Item::Density(density::BIRDS) => "Birds",
+            Item::Density(density::PLANES) => "Planes",
+            Item::Density(density::PEDS) => "Pedestrians",
+            Item::Density(_) => "Cars",
             Item::Voices => "Pedestrian voices",
             Item::ChatModel => "Voice chat model",
             Item::ApiKey => "OpenRouter key",
@@ -82,8 +98,9 @@ impl Item {
         }
     }
 
-    /// The value shown on the right, or None for plain actions.
-    fn value(self, s: &Settings, fullscreen: bool) -> Option<String> {
+    /// The value shown on the right, or None for plain actions. `host` is the host's
+    /// density while following someone else's game.
+    fn value(self, s: &Settings, fullscreen: bool, host: Option<[u16; 4]>) -> Option<String> {
         let on_off = |b: bool| if b { "On" } else { "Off" }.to_string();
         Some(match self {
             Item::MouseSens => format!("{:.1}x", s.mouse_sens),
@@ -95,6 +112,10 @@ impl Item {
             Item::Bloom => s.bloom.name().to_string(),
             Item::Clouds => on_off(s.clouds),
             Item::Fullscreen => on_off(fullscreen),
+            Item::Density(k) => match host {
+                Some(d) => format!("{}% (host's)", d[k]),
+                None => slider(s.density[k], density::KINDS[k].max_pct),
+            },
             Item::Voices => on_off(s.voices),
             Item::ChatModel => shorten(&s.chat_model),
             Item::ApiKey => {
@@ -109,6 +130,13 @@ impl Item {
             Item::Resume | Item::Quit => return None,
         })
     }
+}
+
+/// A percentage as a bar out of `max`: "[#####-----] 100%".
+fn slider(pct: u16, max: u16) -> String {
+    const WIDTH: usize = 12;
+    let filled = ((pct as f32 / max.max(1) as f32) * WIDTH as f32).round() as usize;
+    format!("[{}{}] {pct:>3}%", "#".repeat(filled.min(WIDTH)), "-".repeat(WIDTH - filled.min(WIDTH)))
 }
 
 /// Long model ids, cut down to fit the row.
@@ -227,7 +255,7 @@ fn build_menu(mut commands: Commands) {
                             Node {
                                 justify_content: JustifyContent::SpaceBetween,
                                 align_items: AlignItems::Center,
-                                padding: UiRect::axes(Val::Px(12.0), Val::Px(3.0)),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(1.0)),
                                 border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
@@ -235,7 +263,7 @@ fn build_menu(mut commands: Commands) {
                         ))
                         .with_children(|row| {
                             row.spawn((Text::new(item.label()), font(16.0)));
-                            if item.value(&Settings::default(), false).is_some() {
+                            if item.value(&Settings::default(), false, None).is_some() {
                                 row.spawn(Node {
                                     align_items: AlignItems::Center,
                                     column_gap: Val::Px(10.0),
@@ -315,6 +343,7 @@ fn menu_input(
     mut look: ResMut<MouseLook>,
     mut exit: MessageWriter<AppExit>,
     mut typed: MessageReader<KeyboardInput>,
+    shared: Res<Shared>,
 ) {
     let (mut window, mut cursor) = window.into_inner();
     if let Some((row, mut text)) = menu.editing.take() {
@@ -399,7 +428,7 @@ fn menu_input(
         if ask.close {
             menu.open = false;
         } else if change != 0 || activate {
-            match apply(ITEMS[row], change, &mut settings, &mut window) {
+            match apply(ITEMS[row], change, &mut settings, &mut window, !shared.host) {
                 Some(Action::Close) => menu.open = false,
                 Some(Action::Quit) => {
                     exit.write(AppExit::Success);
@@ -493,7 +522,8 @@ fn commit(item: Item, text: &str, s: &mut Settings) {
 }
 
 /// Changes an item by `change` steps (-1 or +1), or picks it when `change` is 0.
-fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window) -> Option<Action> {
+/// `following`: in someone else's game, whose density counts (so ours can't be changed).
+fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window, following: bool) -> Option<Action> {
     // Picking a value row steps it up, wrapping round at the top.
     let wrap = change == 0;
     let dir = if change == 0 { 1.0 } else { change.signum() as f32 };
@@ -513,6 +543,11 @@ fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window) -> Opti
         Item::InvertY => s.invert_y = !s.invert_y,
         Item::Fov => s.fov = stepped(s.fov, 5.0, 50.0, 110.0),
         Item::Clouds => s.clouds = !s.clouds,
+        Item::Density(_) if following => {}
+        Item::Density(k) => {
+            let max = density::KINDS[k].max_pct as f32;
+            s.density[k] = stepped(s.density[k] as f32, density::STEP as f32, 0.0, max).round() as u16;
+        }
         Item::Bloom => {
             s.bloom = s.bloom.step(if change == 0 { 1 } else { change.signum() }, wrap);
             s.bloom_saved = true;
@@ -549,6 +584,7 @@ fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window) -> Opti
 fn show_menu(
     menu: Res<Menu>,
     settings: Res<Settings>,
+    (shared, density): (Res<Shared>, Res<Density>),
     window: Single<&Window, With<PrimaryWindow>>,
     mut root: Single<&mut Visibility, With<MenuRoot>>,
     mut rows: Query<(&Row, &mut BackgroundColor)>,
@@ -572,7 +608,10 @@ fn show_menu(
                 let shown = if ITEMS[v.0] == Item::ApiKey { mask(typed) } else { shorten(typed) };
                 format!("{shown}_")
             }
-            _ => ITEMS[v.0].value(&settings, fullscreen).unwrap_or_default(),
+            _ => {
+                let host = (!shared.host).then_some(density.0);
+                ITEMS[v.0].value(&settings, fullscreen, host).unwrap_or_default()
+            }
         };
         if text.0 != want {
             text.0 = want;
@@ -588,33 +627,44 @@ mod tests {
     fn values_step_and_clamp() {
         let mut s = Settings::default();
         let mut w = Window::default();
-        apply(Item::Fov, 1, &mut s, &mut w);
+        apply(Item::Fov, 1, &mut s, &mut w, false);
         assert_eq!(s.fov, 75.0);
         for _ in 0..20 {
-            apply(Item::Fov, 1, &mut s, &mut w);
+            apply(Item::Fov, 1, &mut s, &mut w, false);
         }
         assert_eq!(s.fov, 110.0);
         // Picking the row at the top wraps round to the bottom.
-        apply(Item::Fov, 0, &mut s, &mut w);
+        apply(Item::Fov, 0, &mut s, &mut w, false);
         assert_eq!(s.fov, 50.0);
         for _ in 0..30 {
-            apply(Item::MouseSens, -1, &mut s, &mut w);
+            apply(Item::MouseSens, -1, &mut s, &mut w, false);
         }
         assert!((s.mouse_sens - 0.1).abs() < 1e-4);
-        assert!(matches!(apply(Item::Quit, 0, &mut s, &mut w), Some(Action::Quit)));
-        assert!(apply(Item::Quit, 1, &mut s, &mut w).is_none());
+        assert!(matches!(apply(Item::Quit, 0, &mut s, &mut w, false), Some(Action::Quit)));
+        assert!(apply(Item::Quit, 1, &mut s, &mut w, false).is_none());
         // Chat models step through the suggestions, and picking the row starts typing.
-        apply(Item::ChatModel, 1, &mut s, &mut w);
+        apply(Item::ChatModel, 1, &mut s, &mut w, false);
         assert_eq!(s.chat_model, CHAT_MODELS[1]);
-        apply(Item::ChatModel, -1, &mut s, &mut w);
-        apply(Item::ChatModel, -1, &mut s, &mut w);
+        apply(Item::ChatModel, -1, &mut s, &mut w, false);
+        apply(Item::ChatModel, -1, &mut s, &mut w, false);
         assert_eq!(s.chat_model, CHAT_MODELS[CHAT_MODELS.len() - 1]);
-        assert!(matches!(apply(Item::ChatModel, 0, &mut s, &mut w), Some(Action::Edit)));
+        assert!(matches!(apply(Item::ChatModel, 0, &mut s, &mut w, false), Some(Action::Edit)));
         commit(Item::ChatModel, "  some/model  ", &mut s);
         assert_eq!(s.chat_model, "some/model");
         commit(Item::ChatModel, "", &mut s);
         assert_eq!(s.chat_model, "some/model");
         assert_eq!(mask("sk-or-v1-1234abcd"), "••••abcd");
+        // Density sliders step by 10% up to their top, and can't be changed while following.
+        let peds = Item::Density(density::PEDS);
+        apply(peds, 1, &mut s, &mut w, false);
+        assert_eq!(s.density[density::PEDS], 110);
+        apply(peds, 1, &mut s, &mut w, true);
+        assert_eq!(s.density[density::PEDS], 110);
+        for _ in 0..30 {
+            apply(peds, -1, &mut s, &mut w, false);
+        }
+        assert_eq!(s.density[density::PEDS], 0);
+        assert_eq!(slider(100, 200), "[######------] 100%");
     }
 }
 

@@ -153,6 +153,8 @@ pub const GONE_PLANE: u8 = 2;
 /// Someone stole a car (id) or a parked plane (spot) (see vehicles.rs).
 pub const GONE_CAR: u8 = 4;
 pub const GONE_PARKED: u8 = 5;
+/// A player smashed through a tree (id: its index in foliage::TreeSpots).
+pub const GONE_TREE: u8 = 6;
 
 /// The host's records of birds, planes and police, waiting to go out: (tag, bytes).
 /// Each module decides how often to send its own.
@@ -177,7 +179,7 @@ pub struct TowOut(pub Option<(Kind, u16, Vec3, Vec3, Vec3)>);
 pub struct TowIn(pub Vec<(Kind, u16, Vec3, Vec3, Vec3)>);
 
 /// Works out which world we're in and who hosts it.
-fn elect(time: Res<Time>, mut shared: ResMut<Shared>, net: Option<Res<Net>>) {
+pub(crate) fn elect(time: Res<Time>, mut shared: ResMut<Shared>, net: Option<Res<Net>>) {
     let now = time.elapsed_secs();
     let dt = time.delta_secs();
     shared.world_age += dt;

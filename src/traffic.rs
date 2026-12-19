@@ -45,7 +45,8 @@ use crate::{
     Player, BLOCKS, GRAVITY, PLAYER_RADIUS,
 };
 
-const CAR_COUNT: usize = 120;
+/// Most cars that come or go in one frame when the density changes.
+const KEEP_PER_FRAME: usize = 10;
 const LANE_OFFSET: f32 = 3.0; // from the street centre line
 const STOP_BACK: f32 = 8.0; // where a lane meets an intersection, from its centre
 const TURN_SPEED: f32 = 7.0;
@@ -80,7 +81,7 @@ impl Plugin for TrafficPlugin {
             .add_systems(Startup, load_cars)
             .add_systems(
                 Update,
-                (prepare_models, respawn_cars.run_if(hosting), mirror_cars, drive_cars, remote_rams.run_if(hosting))
+                (prepare_models, (respawn_cars, keep_cars).chain().run_if(hosting), mirror_cars, drive_cars, remote_rams.run_if(hosting))
                     .chain()
                     .before(crate::simulate),
             )
@@ -428,6 +429,7 @@ fn prepare_models(
     nodes: Res<Assets<GltfNode>>,
     meshes: Res<Assets<GltfMesh>>,
     mut shared: ResMut<Shared>,
+    density: Res<crate::density::Density>,
 ) {
     if !assets.models.is_empty() {
         return;
@@ -456,7 +458,8 @@ fn prepare_models(
 
     let mut rng = StdRng::seed_from_u64(42);
     let centre = IVec2::splat(BLOCKS / 2);
-    for id in 0..CAR_COUNT as u16 {
+    let count = density.count(crate::density::CARS);
+    for id in 0..count as u16 {
         // Most cars start near the middle of the city, where the player is.
         let node = loop {
             let n = if rng.random_bool(0.7) {
@@ -470,7 +473,7 @@ fn prepare_models(
         };
         spawn_car(&mut commands, &assets, &mut rng, node, id);
     }
-    shared.next_car = shared.next_car.max(CAR_COUNT as u16);
+    shared.next_car = shared.next_car.max(count as u16);
 }
 
 fn pick_model(rng: &mut impl Rng) -> usize {
@@ -883,6 +886,57 @@ fn respawn_cars(
         spawn_car(&mut commands, &assets, &mut rng, node, id);
         false
     });
+}
+
+/// The host: adds or removes cars when the density changes (see density.rs). Cars on
+/// their way in as replacements count, and are the first to be called off; then the
+/// cars driving furthest from any player go. Loose cars aren't traffic, and don't count.
+fn keep_cars(
+    mut commands: Commands,
+    density: Res<crate::density::Density>,
+    mut shared: ResMut<Shared>,
+    mut respawns: ResMut<CarRespawns>,
+    assets: Res<CarAssets>,
+    cars: Query<(Entity, &Car, &Transform)>,
+    player: Single<&Transform, (With<Player>, Without<Car>)>,
+    remotes: Query<&Transform, (With<RemotePlayer>, Without<Car>, Without<Player>)>,
+) {
+    if assets.models.is_empty() {
+        return;
+    }
+    let want = density.count(crate::density::CARS);
+    let driving = cars.iter().filter(|(_, c, _)| c.loose.is_none()).count();
+    let have = driving + respawns.0.len();
+    if have < want {
+        let mut rng = rand::rng();
+        for _ in 0..(want - have).min(KEEP_PER_FRAME) {
+            let node = loop {
+                let n = IVec2::new(rng.random_range(0..=BLOCKS), rng.random_range(0..=BLOCKS));
+                if node_in_grid(n) {
+                    break n;
+                }
+            };
+            let id = shared.new_car_id();
+            spawn_car(&mut commands, &assets, &mut rng, node, id);
+        }
+    } else if have > want {
+        let mut extra = have - want;
+        let called_off = extra.min(respawns.0.len());
+        let keep = respawns.0.len() - called_off;
+        respawns.0.truncate(keep);
+        extra -= called_off;
+        let players: Vec<Vec3> = std::iter::once(player.translation).chain(remotes.iter().map(|t| t.translation)).collect();
+        let nearest = |p: Vec3| players.iter().map(|q| q.distance_squared(p)).fold(f32::MAX, f32::min);
+        let mut by_distance: Vec<(f32, Entity)> = cars
+            .iter()
+            .filter(|(_, c, _)| c.loose.is_none())
+            .map(|(e, _, tf)| (nearest(tf.translation), e))
+            .collect();
+        by_distance.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, e) in by_distance.into_iter().take(extra.min(KEEP_PER_FRAME)) {
+            commands.entity(e).despawn();
+        }
+    }
 }
 
 pub(crate) fn drive_cars(

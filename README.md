@@ -113,12 +113,26 @@ the two. Let go of the button (or jump in the air) to release it.
 Esc (or Options on a controller) opens the menu. The game is multiplayer, so it doesn't
 stop time: the world keeps going while you're in it, and Pip just stands there. It has
 mouse sensitivity, controller look speed, invert look, field of view, shadow quality,
-ambient occlusion, bloom, clouds, fullscreen and pedestrian voices (see below), plus
-Resume and Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
+ambient occlusion, bloom, clouds, fullscreen, how many birds, planes, pedestrians and
+cars there are (see Density, below) and pedestrian voices (see below), plus Resume and
+Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
 Cross to pick, Esc or Circle to go back; or point and click. Settings are saved to
 `settings.txt` in the folder you run the game from. The controls list and the stats line
 (speed, tricks, mayhem counts, fps) only show while the menu is open; trick names and
 lost limbs still pop up during play.
+
+### Density
+
+The **Birds**, **Planes**, **Pedestrians** and **Cars** sliders set how many of each the
+city has, as a percentage of the usual 180 birds, 2 planes, 600 pedestrians and 120
+cars, in 10% steps: birds up to 300%, planes 400%, pedestrians 200% and cars 250%. Turn
+one down and the ones furthest from any player leave; turn it up and more turn up
+(`src/density.rs`).
+
+In multiplayer the host's sliders count, because the host runs those things for
+everyone. Players who join see the host's numbers in their menu, marked "(host's)",
+and can't change them. Their own settings are kept, and apply again when they play alone
+or take over as host.
 
 ### Pedestrian voices
 
@@ -258,7 +272,9 @@ each collection to `assets/cars/<car>.glb`.
   players (orange), planes (blue), parked planes, and the police (blue cops, a red
   helicopter).
 - **Respawning** puts you at one of ten street corners around the city, chosen at random.
-- **Parks** have low-poly trees, bushes and grass, made in code (`foliage.rs`).
+- **Parks** have low-poly trees, bushes and grass, made in code (`foliage.rs`). Trees
+  can be destroyed: an explosion near one, a rocket into its leaves, or crashing through
+  it at speed knocks the trunk and leaves off as debris and leaves a stump.
 - **Particles** (`particles.rs`): dust drifting in the air around you, wind streaks when
   you're going fast, a ring of dust when you land hard, a puff of web where a hook
   strikes, and leaves falling from nearby trees.
@@ -292,6 +308,26 @@ response to escape (the stars clear). Die and they clear too; if the police kill
 WASTED fills the screen (`police.rs`). Each player has their own police; others see
 them.
 
+### Inside the buildings
+
+A building's insides appear once a blast opens it up (`interiors.rs`). Offices are full
+of desk pods with monitors and chairs, partitions, filing cabinets, plants, a water
+cooler, ceiling lights and, on big floors, a meeting table. Street-level shops have
+shelves of goods and a counter. The storeys near each blast get furnished and staffed
+with office workers, who are animals in shirts like the pedestrians. Furniture caught in
+a blast flies out as debris, and furniture whose floor is blown away falls.
+
+When their building is hit, everyone in it panics: people nearest the blast panic
+first. They run for the stairwell in the middle of the building, go down to the street,
+burst out of the nearest side and run off. A blast throws or splatters anyone close to
+it. Anyone who runs over a hole in the floor falls through: a long fall splatters them,
+and a short one leaves them dazed for a moment. You can bowl them over too. Floors
+furnished more than 90 seconds after the first hit are empty, because everyone's already
+gone.
+
+Furniture is the same in every player's game. The office workers aren't shared: each
+game runs its own.
+
 ### Rubble and craters
 
 A blast that brings part of a building down breaks it into rubble (`rubble.rs`): real
@@ -301,8 +337,8 @@ pieces that fall, settle, can be hooked and swung, and hurt whatever a fast one 
 redrawn with blocky dirt walls. Everything falls into the holes. Craters and the
 rubble's starting push come out the same in every player's game.
 
-Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `steal`, `police` and
-`crater`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
+Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `steal`, `police`,
+`crater`, `trees`, `interiors` and `density`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
 frame rate up, and what could come next.
 
 ## Sound
@@ -368,6 +404,8 @@ is an equal peer.
   - **Buildings:** rockets and explosions are shared, so everyone sees the same holes.
     Someone who joins later (or two games that were played separately and then find each
     other) catch up on all the damage within a second or two.
+  - **Trees** broken by explosions are shared and caught up on like building damage.
+    A tree someone crashes through is only seen by players who are already there.
   - **Cars and people:** one game, the host, runs them for everyone and keeps the others
     in step, so the same cars drive the same streets on every screen, and wrecks,
     splatters and towed cars are the same for everyone. The game that's been running
