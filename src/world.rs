@@ -155,6 +155,8 @@ pub const GONE_CAR: u8 = 4;
 pub const GONE_PARKED: u8 = 5;
 /// A player smashed through a tree (id: its index in foliage::TreeSpots).
 pub const GONE_TREE: u8 = 6;
+/// A player took a boat from the shared fleet.
+pub const GONE_BOAT: u8 = 7;
 
 /// The host's records of birds, planes and police, waiting to go out: (tag, bytes).
 /// Each module decides how often to send its own.

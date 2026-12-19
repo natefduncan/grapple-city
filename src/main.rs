@@ -15,8 +15,8 @@
 //!   Space        jump; on a wall, wall jump
 //!   (wall run)   in the air, move fast along a wall while holding a direction
 //!   F / middle   use your weapon: fire, throw or swing (hold for the machine gun)
-//!   Tab (hold)   weapon wheel: move the mouse to a weapon, let go to pick it; 1-7 and
-//!                the mouse wheel pick one too (see arsenal.rs)
+//!   Tab (hold)   radial weapon selector; move toward a weapon and release
+//!   RMB          aim when no web is out; scroll for sniper zoom
 //!   R            respawn
 //!   M            mute / unmute (see sound.rs)
 //!
@@ -39,6 +39,7 @@ use bevy::{
 
 mod anim;
 mod arsenal;
+mod weapon_ui;
 mod chat;
 mod city;
 mod debris;
@@ -672,9 +673,9 @@ struct SpeedText;
 struct HelpText;
 
 const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: attack | Tab (hold) / 1-7 / wheel: weapons | G: steal car/plane | R: respawn | T: talk | M: mute | F11: fullscreen\n\
+     RMB: reel / aim | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: attack (hold/release bow) | Tab (hold): weapon wheel | Scroll: sniper zoom | G: drive car/plane/boat | R: respawn | T: talk | M: mute | F11: fullscreen\n\
      Controller: L stick move | R stick look | R2 grapple | L2 second web | Circle reel | X jump | L1/L3 sprint | \
-     R1 attack | R3 weapon wheel | Square steal car/plane | Triangle respawn | Options menu\n\
+     R1 attack | R3 weapon wheel | Square drive car/plane/boat | Triangle respawn | Options menu\n\
      Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister\n\
      In the air: Z glider (look to steer, down to dive, up to flare) | X parachute (WASD to drift) | again to stow | L3: glider, parachute, stow";
 const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
@@ -1143,6 +1144,7 @@ fn camera_look(
     mut rig: ResMut<CamRig>,
     settings: Res<settings::Settings>,
     wheel: Res<arsenal::Wheel>,
+    scope: Res<weapon_ui::Scope>,
 ) {
     let dt = time.delta_secs();
     // While the weapon wheel is open the mouse and right stick choose a weapon instead.
@@ -1191,6 +1193,8 @@ fn camera_look(
     }
     look.last_cursor = cursor_pos;
 
+    if !pointing { turn = Vec2::ZERO; }
+    if let Some(fov) = scope.fov() { turn *= (fov / settings.fov).clamp(0.025, 1.0); }
     rig.yaw += turn.x;
     rig.pitch = (rig.pitch + turn.y).clamp(-1.4, 1.4);
 }
@@ -1305,6 +1309,7 @@ fn grapple_input(
     pad: Res<pad::Pad>,
     look: Res<MouseLook>,
     aim: Res<Aim>,
+    wheel: Res<arsenal::Wheel>,
     mut grapple: ResMut<Grapple>,
     mut player: Single<(&mut Player, &Transform, &injury::Injuries)>,
 ) {
@@ -1318,7 +1323,7 @@ fn grapple_input(
     let fire = (mouse_ok && mouse.just_pressed(MouseButton::Left)) || pad.fire_just_pressed;
 
     // Firing the hook takes at least one arm.
-    if fire && inj.arms() > 0 {
+    if fire && !wheel.open && inj.arms() > 0 {
         if let Some(target) = aim.0 {
             *grapple = Grapple::Flying {
                 pos: tf.translation + Vec3::Y * 0.8,
@@ -1635,24 +1640,26 @@ fn update_camera(
     city: Res<City>,
     mut rig: ResMut<CamRig>,
     player: Single<(&Transform, &Player), Without<Camera3d>>,
-    camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
+    camera: Single<(&mut Transform, &mut Projection, &mut DistanceFog), With<Camera3d>>,
     shake: Res<weapons::Shake>,
     juice: Res<juice::Juice>,
     settings: Res<settings::Settings>,
     riding: Res<vehicles::Riding>,
+    scope: Res<weapon_ui::Scope>,
 ) {
     let (ptf, p) = *player;
-    let (mut ctf, mut proj) = camera.into_inner();
+    let (mut ctf, mut proj, mut fog) = camera.into_inner();
     let dt = time.delta_secs();
 
     let speed = p.vel.length();
-    let want_dist = 7.0
+    let mut want_dist = 7.0
         + (speed / MAX_SPEED).min(1.0) * 6.0
         + match riding.info().map(|r| r.kind) {
-            Some(vehicles::RIDE_CAR) => 4.0,
+            Some(vehicles::RIDE_CAR | vehicles::RIDE_BOAT) => 4.0,
             Some(_) => 16.0,
             None => 0.0,
         };
+    if scope.active { want_dist = 3.0; }
     rig.distance += (want_dist - rig.distance) * (3.0 * dt).min(1.0);
 
     // Tilt the camera away from the wall while wall running.
@@ -1671,6 +1678,17 @@ fn update_camera(
         .map(|t| (t - 0.4).max(0.5))
         .unwrap_or(rig.distance);
     let mut cam_pos = pivot + back * dist;
+    if scope.active && !scope.sniper() {
+        let shoulder = rot * Vec3::X;
+        let room = raycast(&city,cam_pos,shoulder,0.8).map_or(0.8,|t| (t-0.15).max(0.0));
+        cam_pos += shoulder*room;
+    }
+    if scope.sniper() {
+        let forward = -back;
+        let eye = ptf.translation + Vec3::Y * 1.2;
+        let offset = raycast(&city,eye,forward,0.65).map_or(0.65,|t| (t-0.1).max(0.0));
+        cam_pos = eye + forward * offset;
+    }
     cam_pos.y = cam_pos.y.max(streets::ground_height(cam_pos) + 0.3);
 
     // Explosions shake the camera.
@@ -1680,10 +1698,13 @@ fn update_camera(
     ctf.translation = cam_pos;
     ctf.rotation = rot * Quat::from_rotation_x(juice.kick) * Quat::from_rotation_z((t * 0.9).sin() * jolt * 0.03);
 
+    fog.falloff = if scope.sniper() {
+        FogFalloff::Linear { start: 650.0, end: 2200.0 }
+    } else { FogFalloff::Linear { start: 380.0, end: 1500.0 } };
     // Widen the field of view with speed for a sense of velocity.
     if let Projection::Perspective(ref mut persp) = *proj {
-        let want_fov = (settings.fov + 30.0 * (speed / MAX_SPEED).powf(1.3)).to_radians();
-        persp.fov += (want_fov - persp.fov) * (4.0 * dt).min(1.0);
+        let want_fov = scope.fov().unwrap_or(settings.fov + 30.0 * (speed / MAX_SPEED).powf(1.3)).to_radians();
+        persp.fov += (want_fov - persp.fov) * (if scope.active { 12.0 } else { 4.0 } * dt).min(1.0);
     }
 }
 
@@ -1799,8 +1820,10 @@ fn update_hud(
     mut crosshair: Single<&mut BackgroundColor, With<Crosshair>>,
     mut text: Single<&mut Text, (With<SpeedText>, Without<HelpText>)>,
     menu: Res<menu::Menu>,
+    scope: Res<weapon_ui::Scope>,
+    wheel: Res<arsenal::Wheel>,
 ) {
-    crosshair.0 = if aim.0.is_some() {
+    crosshair.0 = if scope.active || wheel.open { Color::NONE } else if aim.0.is_some() {
         Color::srgb(0.3, 1.0, 0.4)
     } else {
         Color::srgba(1.0, 1.0, 1.0, 0.5)

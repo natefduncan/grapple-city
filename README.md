@@ -67,15 +67,16 @@ cargo test
 | Mouse        | Look around (click to capture the mouse)                      |
 | Arrow keys   | Look around                                                   |
 | Left mouse   | Fire the grappling hook; hold to stay attached                |
-| Right mouse  | Reel the rope in                                              |
+| Right mouse  | Reel the rope in or aim the equipped weapon                                              |
 | V or mouse back button | Second web (see below); hold to keep it             |
 | W A S D      | Run, steer in the air, pump your swing                        |
 | Shift        | Sprint                                                        |
 | Space        | Jump; wall jump while wall running                            |
 | F or middle mouse | Use your weapon: fire, throw or swing (hold for the machine gun) |
-| Tab (hold)        | Weapon wheel: move the mouse to a weapon, let go of Tab   |
-| 1–7 / mouse wheel | Pick a weapon                                             |
-| G            | Get into (steal) a car or plane, or get out                   |
+| Tab (hold)        | Radial weapon selector: move toward a weapon icon, release Tab |
+| Mouse wheel / + / − | Increase or decrease sniper scope zoom while aiming         |
+| Left Alt          | Aim the equipped weapon, even while a web is attached     |
+| G            | Get into a car, plane or boat, or get out                   |
 | R            | Respawn                                                       |
 | T            | Talk to the nearest pedestrian (see Pedestrian voices)        |
 | Z            | In the air: open / stow the glider (see below)                |
@@ -96,13 +97,14 @@ capture is needed.
 | Right stick  | Look around                                                   |
 | R2           | Fire the grappling hook; hold to stay attached                |
 | L2           | Second web (see below); hold to keep it                       |
-| Circle       | Reel the rope in                                              |
+| Circle       | Reel the rope in or aim the equipped weapon                  |
 | Cross (X)    | Jump; wall jump; let go of the rope in the air                |
 | L1 or L3     | Sprint                                                        |
-| R1           | Use your weapon (hold for the machine gun)                    |
-| R3           | Weapon wheel: push the right stick at a weapon, let it go     |
+| R1           | Use your weapon (hold for machine gun; draw/release bow)       |
+| R3           | Radial selector: push the right stick toward an icon, let it go |
+| Circle + D-pad up/down | Increase/decrease sniper zoom while aiming               |
 | L3 (in the air) | Glider, then parachute, then stow them (see below)         |
-| Square       | Get into (steal) a car or plane, or get out                   |
+| Square       | Get into a car, plane or boat, or get out                   |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
 | Options      | Pause menu                                                    |
@@ -318,10 +320,12 @@ each collection to `assets/cars/<car>.glb`.
   the lake under the city's bridges to the southern beach and marina. Boats travel on
   the lake, river and sea.
 
-### Stealing cars and planes
+### Driving cars, planes and boats
 
-Press G (Square on a controller) next to a car, or one of the six planes parked at the
-airport terminal east of the city, to get in; press it again to get out. Cars: W/S drive
+Press G (Square on a controller) next to a car, boat or one of the six planes parked at the
+airport terminal east of the city, to get in; press it again to get out. Both moored and moving
+boats can be driven. W/S throttle and reverse, A/D steer, Space or Cross brakes. Boats float and stay in
+navigable water, including the river under city bridges. Cars: W/S drive
 and brake, A/D steer, Space handbrake. Planes fly where the camera looks: W/S throttle,
 and they need speed to take off. Both webs and the bazooka still work from inside (the
 ropes pull on the vehicle). You can't be hurt inside; if the vehicle is wrecked you're
@@ -410,13 +414,16 @@ Under WSL there is usually no audio device, so the game is silent there; use
   - **Pistol:** one accurate shot each press. **Machine gun:** hold to fire; it sprays.
   - **Shotgun:** a spray of pellets: brutal up close, weak further off.
   - **Sniper rifle:** slow, but dead straight and a long way; one shot splatters a
-    person or wrecks a car.
+    person or wrecks a car. Hold aim for the scope and scroll through four zoom levels,
+    from 6× to 48×.
+  - **Bow:** hold F, middle mouse or R1 to draw, then release to shoot. Arrows fly
+    through the world, drop under gravity and stick into the terrain.
   - **Lightsaber:** swing at anything within reach: people come apart, cars are cut
     open, walls and trees lose a slice. It knocks police rockets back the way they came.
 
   Bullets knock people down (three hits and they come apart), dent and wreck cars, take
   out the police and the helicopter, and cost other players limbs. Shots are shared, so
-  other players see your tracers, grenades and swings and get hurt by them.
+  other players see your tracers, arrows, grenades and swings and get hurt by them.
 - **Grappling people and cars:** the hook catches people and cars as well as buildings.
   The rope then pulls on both ends, the lighter one more. People are lighter than you,
   so hooking someone yanks them off their feet; reel them in (right mouse / L2) or leap

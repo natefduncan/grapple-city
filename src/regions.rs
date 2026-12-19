@@ -54,6 +54,8 @@ impl Plugin for RegionsPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_landscape.after(crate::city::setup_city))
             .add_systems(Update, animate_bikes.before(crate::simulate))
+            .add_systems(Update, replenish_boats.before(animate_boats))
+            .add_systems(Update, animate_wakes.after(crate::simulate))
             .add_systems(Update, debug_regions.after(crate::update_camera))
             .add_systems(
                 Update,
@@ -1081,11 +1083,12 @@ pub fn airport_position(lane: u16, time: f32) -> Vec3 {
     )
 }
 
-#[derive(Component)]
+#[derive(Clone, Copy)]
 enum BoatRoute {
     Lake { phase: f32, radius: f32 },
     River { phase: f32 },
     Sea { phase: f32, center: Vec2 },
+    Docked(Vec2),
 }
 
 impl BoatRoute {
@@ -1115,6 +1118,7 @@ impl BoatRoute {
             Self::Sea { phase, center } => {
                 center + Vec2::from_angle(t * 0.035 + phase) * Vec2::new(110.0, 65.0)
             }
+            Self::Docked(p) => p,
         }
     }
 }
@@ -1175,62 +1179,253 @@ fn boat_mesh(color: Vec3, cabin: bool) -> CityMesh {
     m
 }
 
-fn spawn_boat(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    mats: &CityMaterials,
-    color: Vec3,
+/// The same stable boat spots exist in every game, like the aircraft stands.
+#[derive(Clone, Copy)]
+struct BoatSpot {
     route: BoatRoute,
-    cabin: bool,
-) {
-    let p = route.point(0.0);
-    let next = route.point(0.1);
-    let transform = Transform::from_xyz(p.x, WATER, p.y)
-        .looking_to(Vec3::new(next.x - p.x, 0.0, next.y - p.y), Vec3::Y);
-    let mut m = boat_mesh(color, cabin);
-    // Foam trails sit at the surface just behind the stern, attached to the moving boat.
+    paint: u8,
+    model: u8,
+}
+
+#[derive(Component)]
+pub(crate) struct Boat {
+    pub id: u16,
+    pub paint: u8,
+    pub model: u8,
+    pub vel: Vec3,
+    route: BoatRoute,
+}
+
+#[derive(Component)]
+struct BoatWake;
+
+#[derive(Resource)]
+pub(crate) struct BoatFleet {
+    spots: Vec<BoatSpot>,
+    hulls: [[Handle<Mesh>; 4]; 2],
+    wake: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    returning: Vec<f32>,
+}
+
+impl BoatFleet {
+    pub fn taken(&mut self, id: u16) {
+        if let Some(wait) = self.returning.get_mut(id as usize) {
+            *wait = 60.0;
+        }
+    }
+
+    pub fn visual(&self, commands: &mut Commands, parent: Entity, model: u8, paint: u8) {
+        let mesh = self.hulls[model.min(1) as usize][paint as usize % 4].clone();
+        commands.entity(parent).with_children(|b| {
+            b.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(self.material.clone()),
+                Transform::default(),
+            ));
+            b.spawn((
+                BoatWake,
+                Mesh3d(self.wake.clone()),
+                MeshMaterial3d(self.material.clone()),
+                Transform::default(),
+                Visibility::Hidden,
+            ));
+        });
+    }
+
+    fn spawn(&self, commands: &mut Commands, id: u16, time: f32) {
+        let spot = self.spots[id as usize];
+        let (tf, vel) = boat_pose(spot.route, time);
+        let e = commands
+            .spawn((
+                Boat {
+                    id,
+                    paint: spot.paint,
+                    model: spot.model,
+                    vel,
+                    route: spot.route,
+                },
+                tf,
+                Visibility::default(),
+                MapDot {
+                    color: Color::srgb(0.36, 0.76, 0.98),
+                    size: 4.0,
+                },
+            ))
+            .id();
+        self.visual(commands, e, spot.model, spot.paint);
+    }
+}
+
+fn create_fleet(meshes: &mut Assets<Mesh>, mats: &CityMaterials, colors: [Vec3; 4]) -> BoatFleet {
+    let mut spots = Vec::new();
+    for i in 0..4 {
+        spots.extend([
+            BoatSpot {
+                route: BoatRoute::Lake {
+                    phase: i as f32 * TAU / 4.0,
+                    radius: 0.54 + (i % 2) as f32 * 0.18,
+                },
+                paint: i,
+                model: 1,
+            },
+            BoatSpot {
+                route: BoatRoute::River {
+                    phase: 160.0 + i as f32 * 600.0,
+                },
+                paint: i,
+                model: 0,
+            },
+            BoatSpot {
+                route: BoatRoute::Sea {
+                    phase: i as f32 * 1.7,
+                    center: Vec2::new(-380.0 + i as f32 * 250.0, 730.0),
+                },
+                paint: i,
+                model: 1,
+            },
+        ]);
+    }
+    for (i, x) in [-315.0, -250.0, -185.0, 250.0, 315.0, 380.0]
+        .into_iter()
+        .enumerate()
+    {
+        spots.push(BoatSpot {
+            route: BoatRoute::Docked(Vec2::new(x + 5.0, 600.0 - (i % 2) as f32 * 15.0)),
+            paint: (i % 4) as u8,
+            model: 1,
+        });
+    }
+    let hulls = std::array::from_fn(|model| {
+        colors.map(|color| meshes.add(boat_mesh(color, model == 1).into_mesh()))
+    });
+    let mut wake = CityMesh::default();
     for sign in [-1.0, 1.0] {
         let a = Vec3::new(sign * 0.5, 0.02, 3.6);
         let b = Vec3::new(sign * 2.0, 0.02, 12.5);
         let c = Vec3::new(sign * 0.7, 0.02, 9.5);
         let color = Vec3::new(0.64, 0.85, 0.88);
         if sign > 0.0 {
-            triangle(&mut m, a, c, b, color);
+            triangle(&mut wake, a, c, b, color);
         } else {
-            triangle(&mut m, a, b, c, color);
+            triangle(&mut wake, a, b, c, color);
         }
     }
-    commands.spawn((
-        Mesh3d(meshes.add(m.into_mesh())),
-        MeshMaterial3d(mats.plain()),
-        transform,
-        route,
-        MapDot {
-            color: Color::srgb(0.36, 0.76, 0.98),
-            size: 4.0,
-        },
-    ));
+    BoatFleet {
+        returning: vec![0.0; spots.len()],
+        spots,
+        hulls,
+        wake: meshes.add(wake.into_mesh()),
+        material: mats.plain(),
+    }
 }
 
-fn animate_boats(
+fn boat_pose(route: BoatRoute, time: f32) -> (Transform, Vec3) {
+    let p = route.point(time);
+    let dir = route.point(time + 0.1) - route.point(time - 0.1);
+    let vel = Vec3::new(dir.x, 0.0, dir.y) / 0.2;
+    (
+        Transform::from_xyz(p.x, WATER, p.y).looking_to(vel.normalize_or(Vec3::NEG_Z), Vec3::Y),
+        vel,
+    )
+}
+
+/// Replace taken boats after a minute and remove the same slot when a peer steals one.
+fn replenish_boats(
+    mut commands: Commands,
+    time: Res<Time>,
     shared: Res<Shared>,
-    mut boats: Query<(Entity, &BoatRoute, &mut Transform)>,
-    mut colliders: ResMut<CarColliders>,
+    mut fleet: ResMut<BoatFleet>,
+    mut gone: ResMut<crate::world::GoneIn>,
+    boats: Query<(Entity, &Boat)>,
 ) {
-    for (entity, route, mut tf) in &mut boats {
-        let t = shared.world_age;
-        let p = route.point(t);
-        let dir = route.point(t + 0.1) - route.point(t - 0.1);
-        let vel = Vec3::new(dir.x, 0.0, dir.y) / 0.2;
-        *tf = Transform::from_xyz(p.x, WATER, p.y).looking_to(vel.normalize_or(Vec3::Z), Vec3::Y);
-        // The boat's deck is a moving surface the player can land on.
-        colliders.0.push(CarBox {
-            center: tf.transform_point(Vec3::new(0.0, 0.02, 0.0)),
+    gone.0.retain(|&(what, id, _)| {
+        if what != crate::world::GONE_BOAT {
+            return true;
+        }
+        fleet.taken(id);
+        for (e, b) in &boats {
+            if b.id == id {
+                commands.entity(e).despawn();
+            }
+        }
+        false
+    });
+    for i in 0..fleet.spots.len() {
+        let wait = &mut fleet.returning[i];
+        if *wait > 0.0 {
+            *wait = (*wait - time.delta_secs()).max(0.0);
+            continue;
+        }
+        if !boats.iter().any(|(_, b)| b.id as usize == i) {
+            fleet.spawn(&mut commands, i as u16, shared.world_age);
+        }
+    }
+}
+
+pub(crate) fn boat_colliders(
+    entity: Entity,
+    tf: &Transform,
+    vel: Vec3,
+    model: u8,
+    boxes: &mut CarColliders,
+) {
+    boxes.0.push(CarBox {
+        center: tf.transform_point(Vec3::new(0.0, 0.02, 0.0)),
+        rot: tf.rotation,
+        half: Vec3::new(1.28, 0.3, 3.0),
+        vel,
+        entity,
+    });
+    if model == 1 {
+        boxes.0.push(CarBox {
+            center: tf.transform_point(Vec3::new(0.0, 1.0, -0.7)),
             rot: tf.rotation,
-            half: Vec3::new(1.28, 0.3, 3.0),
+            half: Vec3::new(1.02, 0.72, 1.25),
             vel,
             entity,
         });
+    }
+}
+
+pub(crate) fn animate_boats(
+    shared: Res<Shared>,
+    mut boats: Query<(Entity, &mut Boat, &mut Transform)>,
+    mut colliders: ResMut<CarColliders>,
+) {
+    for (entity, mut boat, mut tf) in &mut boats {
+        let (pose, vel) = boat_pose(boat.route, shared.world_age);
+        *tf = pose;
+        boat.vel = vel;
+        boat_colliders(entity, &tf, vel, boat.model, &mut colliders);
+    }
+}
+
+fn animate_wakes(
+    mut wakes: Query<(&ChildOf, &mut Visibility), With<BoatWake>>,
+    boats: Query<&Boat>,
+    driven: Query<&crate::vehicles::Driven>,
+) {
+    for (parent, mut visible) in &mut wakes {
+        let speed = boats
+            .get(parent.0)
+            .map(|b| b.vel.length())
+            .or_else(|_| driven.get(parent.0).map(|d| d.vel.length()))
+            .unwrap_or(0.0);
+        *visible = if speed > 1.5 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+/// Depth beneath the water, including the channel under the city's bridges.
+pub(crate) fn water_depth(p: Vec2) -> f32 {
+    if in_city(p) {
+        if in_canal(p) { WATER - BED } else { 0.0 }
+    } else {
+        (WATER - terrain_height(p)).max(0.0)
     }
 }
 
@@ -1485,38 +1680,6 @@ fn setup_landscape(
     ];
     for i in 0..4 {
         let color = colors[i];
-        spawn_boat(
-            &mut commands,
-            &mut meshes,
-            &mats,
-            color,
-            BoatRoute::Lake {
-                phase: i as f32 * TAU / 4.0,
-                radius: 0.54 + (i % 2) as f32 * 0.18,
-            },
-            true,
-        );
-        spawn_boat(
-            &mut commands,
-            &mut meshes,
-            &mats,
-            color,
-            BoatRoute::River {
-                phase: 160.0 + i as f32 * 600.0,
-            },
-            false,
-        );
-        spawn_boat(
-            &mut commands,
-            &mut meshes,
-            &mats,
-            color,
-            BoatRoute::Sea {
-                phase: i as f32 * 1.7,
-                center: Vec2::new(-380.0 + i as f32 * 250.0, 730.0),
-            },
-            true,
-        );
         let bike = Bike {
             phase: i as f32 * TAU / 4.0,
             speed: 0.13 + i as f32 * 0.006,
@@ -1529,16 +1692,11 @@ fn setup_landscape(
             bike,
         ));
     }
-    for (i, x) in [-315.0, -250.0, -185.0, 250.0, 315.0, 380.0]
-        .into_iter()
-        .enumerate()
-    {
-        commands.spawn((
-            Mesh3d(meshes.add(boat_mesh(colors[i % 4], true).into_mesh())),
-            MeshMaterial3d(mats.plain()),
-            Transform::from_xyz(x + 5.0, WATER, 600.0 - (i % 2) as f32 * 15.0),
-        ));
+    let fleet = create_fleet(&mut meshes, &mats, colors);
+    for id in 0..fleet.spots.len() {
+        fleet.spawn(&mut commands, id as u16, 0.0);
     }
+    commands.insert_resource(fleet);
     let mut chair = CityMesh::default();
     chair.cuboid(
         Vec3::new(-0.12, -3.8, -0.12),

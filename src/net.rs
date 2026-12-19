@@ -64,7 +64,7 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 12;
+const VERSION: u8 = 13;
 /// What follows the version byte: a player's state, or a batch of the host's cars and
 /// pedestrians.
 const KIND_PLAYER: u8 = 0;
@@ -1261,7 +1261,18 @@ mod tests {
         assert_eq!(d.density, s.density);
         assert_eq!(d.canopy, s.canopy);
 
-        let none = encode(1, 1, &State { hook: None, tow: None, ..s });
+        let boat = State {
+            ride: Some(RideInfo { kind: crate::vehicles::RIDE_BOAT, model: 1, paint: 3, rot: Quat::IDENTITY }),
+            events: vec![
+                (10, NetEvent::Shot { weapon: crate::arsenal::Weapon::Bow as u8, seed: 0, from: Vec3::Y, dir: Vec3::Z * 97.0 }),
+                (11, NetEvent::Gone { what: crate::world::GONE_BOAT, id: 12, vel: Vec3::ZERO }),
+            ],
+            ..s
+        };
+        let decoded = decode(&encode(1,2,&boat)).unwrap().2;
+        assert_eq!(decoded.ride,boat.ride);
+        assert_eq!(decoded.events,boat.events);
+        let none = encode(1, 1, &State { hook: None, tow: None, ..boat });
         assert_eq!(decode(&none).unwrap().2.hook, None);
     }
 

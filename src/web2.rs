@@ -40,6 +40,7 @@ pub(crate) fn web2_input(
     pad: Res<Pad>,
     look: Res<MouseLook>,
     aim: Res<Aim>,
+    wheel: Res<crate::arsenal::Wheel>,
     grapple: Res<Grapple>,
     mut g2: ResMut<Grapple2>,
     player: Single<(&mut Player, &Transform, &Injuries)>,
@@ -54,7 +55,7 @@ pub(crate) fn web2_input(
         pressed(&mouse, MouseButton::Back) || pressed(&mouse, MouseButton::Forward)
     };
     let fire = pad.web2 || (m && (keys.just_pressed(KeyCode::KeyV) || thumb(ButtonInput::just_pressed)));
-    if fire && inj.arms() > 0 {
+    if fire && !wheel.open && inj.arms() > 0 {
         if let Some(target) = aim.0 {
             g2.0 = Grapple::Flying {
                 pos: tf.translation + Vec3::Y * 0.8,

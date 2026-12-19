@@ -2,7 +2,7 @@
 //!
 //! Hold Tab, move the mouse towards a weapon and let go of Tab to pick it. On a
 //! controller, click R3, push the right stick towards a weapon and let the stick go.
-//! 1-7 pick a weapon straight away, and the mouse wheel steps through them. F, the middle
+//! F, the middle
 //! mouse button or R1 uses whatever you're holding:
 //!
 //! - **Bazooka:** rockets (weapons.rs).
@@ -13,6 +13,7 @@
 //! - **Machine gun:** hold to keep firing; not very accurate.
 //! - **Sniper rifle:** slow to fire, but goes a long way dead straight, and splatters a
 //!   person or wrecks a car in one shot.
+//! - **Bow:** hold to draw, release a physical arrow that falls under gravity.
 //! - **Lightsaber:** swings at whatever's within reach. People come apart, cars are cut
 //!   open, walls and trees lose a slice. It knocks police rockets that come close back
 //!   the way they came.
@@ -26,7 +27,6 @@ use std::{collections::HashMap, f32::consts::TAU};
 
 use bevy::{
     ecs::system::SystemParam,
-    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
     prelude::*,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -60,28 +60,27 @@ const GRENADE_FUSE: f32 = 2.2;
 const GRENADE_RADIUS: f32 = 0.15;
 /// A grenade's own (gentler) gravity, so throws carry a fair way.
 const GRENADE_GRAVITY: f32 = GRAVITY * 0.7;
-/// Size of the wheel on screen (px).
-const WHEEL_SIZE: f32 = 380.0;
-const SLOT_RADIUS: f32 = 135.0;
-const SLOT_SIZE: Vec2 = Vec2::new(120.0, 36.0);
+const BOW_DRAW_TIME: f32 = 0.9;
+const ARROW_GRAVITY: f32 = GRAVITY * 0.6;
+pub use crate::weapon_ui::Wheel;
+use crate::weapon_ui::Scope;
 
 pub struct ArsenalPlugin;
 
 impl Plugin for ArsenalPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Armory>()
-            .init_resource::<Wheel>()
+            .add_plugins(crate::weapon_ui::WeaponUiPlugin)
             .init_resource::<ShotInbox>()
             .init_resource::<Cuts>()
-            .add_systems(Startup, (setup_arsenal, build_wheel))
-            .add_systems(Update, wheel_input.before(crate::camera_look))
+            .add_systems(Startup, setup_arsenal)
             .add_systems(Update, (fire, deflect).chain().after(crate::grapple_input).before(crate::simulate))
             .add_systems(
                 Update,
-                (remote_shots.after(weapons::incoming).before(weapons::fly_rockets), fly_grenades.after(remote_shots).before(weapons::explode)),
+                (remote_shots.after(weapons::incoming).before(weapons::fly_rockets), fly_grenades.after(remote_shots).before(weapons::explode), fly_arrows.after(remote_shots).before(weapons::explode)),
             )
             .add_systems(Update, apply_cuts.after(weapons::explode).before(crate::city::refresh_lots))
-            .add_systems(Update, (hold, show_wheel).after(crate::update_visuals))
+            .add_systems(Update, hold.after(crate::update_visuals))
             .add_systems(Update, fade_tracers)
             .add_systems(Update, debug_arsenal.after(crate::grapple_input).before(fire));
     }
@@ -99,6 +98,7 @@ pub enum Weapon {
     MachineGun,
     Sniper,
     Lightsaber,
+    Bow,
 }
 
 /// How a gun's bullets behave.
@@ -121,7 +121,7 @@ struct Ballistics {
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 7] = [
+    pub const ALL: [Weapon; 8] = [
         Weapon::Bazooka,
         Weapon::Grenade,
         Weapon::Pistol,
@@ -129,6 +129,7 @@ impl Weapon {
         Weapon::MachineGun,
         Weapon::Sniper,
         Weapon::Lightsaber,
+        Weapon::Bow,
     ];
 
     pub fn from_u8(n: u8) -> Option<Weapon> {
@@ -144,10 +145,11 @@ impl Weapon {
             Weapon::MachineGun => "Machine gun",
             Weapon::Sniper => "Sniper rifle",
             Weapon::Lightsaber => "Lightsaber",
+            Weapon::Bow => "Bow",
         }
     }
 
-    fn blurb(self) -> &'static str {
+    pub(crate) fn blurb(self) -> &'static str {
         match self {
             Weapon::Bazooka => "Rockets. Blows holes in buildings.",
             Weapon::Grenade => "Throw, bounce, boom.",
@@ -156,6 +158,7 @@ impl Weapon {
             Weapon::MachineGun => "Hold to fire.",
             Weapon::Sniper => "One shot, one splat.",
             Weapon::Lightsaber => "Cuts anything. Bats rockets back.",
+            Weapon::Bow => "Hold attack to draw. Release to shoot.",
         }
     }
 
@@ -169,6 +172,7 @@ impl Weapon {
             Weapon::MachineGun => 0.075,
             Weapon::Sniper => 1.3,
             Weapon::Lightsaber => 0.35,
+            Weapon::Bow => 0.4,
         }
     }
 
@@ -249,6 +253,7 @@ impl Weapon {
             Weapon::Sniper => Some((Sfx::Sniper, 0.9)),
             Weapon::Lightsaber => Some((Sfx::SaberSwing, 0.6)),
             Weapon::Grenade => Some((Sfx::GrappleFire, 0.4)),
+            Weapon::Bow => Some((Sfx::BowRelease, 0.65)),
             Weapon::Bazooka => None,
         }
     }
@@ -266,12 +271,19 @@ pub struct Armory {
     hum: Option<Entity>,
     /// The autopilot test holds the trigger.
     auto_trigger: bool,
+    draw: f32,
+    drawing: bool,
 }
 
 impl Armory {
-    fn pick(&mut self, w: Weapon) {
+    pub fn draw_fraction(&self) -> f32 { (self.draw / BOW_DRAW_TIME).clamp(0.0, 1.0) }
+    pub fn drawing(&self) -> bool { self.drawing }
+
+    pub(crate) fn pick(&mut self, w: Weapon) {
         if w != self.weapon {
             self.weapon = w;
+            self.draw = 0.0;
+            self.drawing = false;
             self.cooldown = self.cooldown.max(0.2);
         }
     }
@@ -310,6 +322,21 @@ struct GunPart;
 
 #[derive(Component)]
 struct BladePart;
+#[derive(Component)]
+struct BowPart;
+#[derive(Component)]
+struct BowString(f32);
+#[derive(Component)]
+struct NockedArrow;
+
+#[derive(Component)]
+pub(crate) struct Arrow {
+    vel: Vec3,
+    owner: Option<u64>,
+    life: f32,
+    flying: bool,
+}
+
 
 #[derive(Resource)]
 struct ArmsAssets {
@@ -317,12 +344,86 @@ struct ArmsAssets {
     ball: Handle<Mesh>,
     tracer: Handle<StandardMaterial>,
     sniper_tracer: Handle<StandardMaterial>,
+    arrow: Handle<Mesh>,
+    bow: Handle<Mesh>,
+    wood: Handle<StandardMaterial>,
     gun: Handle<StandardMaterial>,
     olive: Handle<StandardMaterial>,
     grenade: Handle<StandardMaterial>,
     blade: Handle<StandardMaterial>,
     spark: Handle<StandardMaterial>,
     blood: Handle<StandardMaterial>,
+}
+
+fn arrow_model() -> Mesh {
+    let mut m = crate::city::CityMesh::default();
+    m.cuboid(
+        Vec3::new(-0.013, -0.013, 0.05),
+        Vec3::new(0.013, 0.013, 0.9),
+        Vec3::new(0.62, 0.36, 0.14),
+    );
+    let tip = Vec3::ZERO;
+    let base = [
+        Vec3::new(-0.055, 0.0, 0.14),
+        Vec3::new(0.0, 0.055, 0.14),
+        Vec3::new(0.055, 0.0, 0.14),
+        Vec3::new(0.0, -0.055, 0.14),
+    ];
+    for i in 0..4 {
+        let a = base[i];
+        let b = base[(i + 1) % 4];
+        m.triangle(
+            [tip, a, b],
+            (a - tip).cross(b - tip).normalize(),
+            [Vec3::splat(0.72); 3],
+        );
+    }
+    for i in 0..3 {
+        let a = i as f32 * TAU / 3.0;
+        let r = Vec3::new(a.cos(), a.sin(), 0.0);
+        let p = Vec3::Z * 0.7;
+        let q = Vec3::Z * 0.91;
+        let f = p + r * 0.08 + Vec3::Z * 0.06;
+        let n = (f - p).cross(q - p).normalize();
+        m.triangle([p, f, q], n, [Vec3::new(0.85, 0.25, 0.12); 3]);
+        m.triangle([q, f, p], -n, [Vec3::new(0.85, 0.25, 0.12); 3]);
+    }
+    m.into_mesh()
+}
+
+fn bow_model() -> Mesh {
+    let mut m = crate::city::CityMesh::default();
+    let wood = Vec3::new(0.47, 0.26, 0.09);
+    for sign in [-1.0, 1.0] {
+        let points = [
+            Vec3::ZERO,
+            Vec3::new(0.0, sign * 0.25, -0.09),
+            Vec3::new(0.0, sign * 0.5, 0.02),
+            Vec3::new(0.0, sign * 0.68, 0.19),
+            Vec3::new(0.0, sign * 0.71, 0.28),
+        ];
+        for segment in points.windows(2) {
+            let a = segment[0];
+            let b = segment[1];
+            let w = Vec3::X * 0.035;
+            let s = (b - a).cross(Vec3::X).normalize() * 0.025;
+            for (p, q) in [
+                (w + s, -w + s),
+                (-w + s, -w - s),
+                (-w - s, w - s),
+                (w - s, w + s),
+            ] {
+                let n = (b - a).cross(q - p).normalize_or(Vec3::Y);
+                m.quad([a + p, b + p, b + q, a + q], n, [wood; 4]);
+            }
+        }
+    }
+    m.cuboid(
+        Vec3::new(-0.045, -0.12, -0.04),
+        Vec3::new(0.045, 0.12, 0.045),
+        Vec3::new(0.12, 0.10, 0.08),
+    );
+    m.into_mesh()
 }
 
 fn setup_arsenal(
@@ -332,6 +433,9 @@ fn setup_arsenal(
 ) {
     let unlit = |c: Color| StandardMaterial { base_color: c, unlit: true, ..default() };
     let assets = ArmsAssets {
+        arrow: meshes.add(arrow_model()),
+        bow: meshes.add(bow_model()),
+        wood: materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.85, ..default() }),
         cube: meshes.add(Cuboid::from_length(1.0)),
         ball: meshes.add(Sphere::new(1.0).mesh().ico(1).unwrap()),
         tracer: materials.add(unlit(Color::srgb(1.0, 0.85, 0.45))),
@@ -348,6 +452,11 @@ fn setup_arsenal(
         .spawn((Held, Transform::default(), Visibility::Hidden))
         .with_children(|h| {
             h.spawn((GunPart, Mesh3d(assets.cube.clone()), MeshMaterial3d(assets.gun.clone()), Transform::default()));
+            h.spawn((BowPart, Mesh3d(assets.bow.clone()), MeshMaterial3d(assets.wood.clone()), Transform::default(), Visibility::Hidden));
+            for side in [-1.0, 1.0] {
+                h.spawn((BowString(side), Mesh3d(assets.cube.clone()), MeshMaterial3d(assets.tracer.clone()), Transform::default(), Visibility::Hidden));
+            }
+            h.spawn((NockedArrow, Mesh3d(assets.arrow.clone()), MeshMaterial3d(assets.wood.clone()), Transform::default(), Visibility::Hidden));
             // The cylinder is upright; lay it along the held direction (-Z).
             h.spawn((
                 BladePart,
@@ -638,17 +747,99 @@ fn spawn_grenade(commands: &mut Commands, arms: &ArmsAssets, from: Vec3, vel: Ve
     ));
 }
 
+fn arrow_velocity(dir: Vec3, charge: f32, player_vel: Vec3) -> Vec3 {
+    (dir * (27.0 + 70.0 * charge.clamp(0.0, 1.0)) + player_vel * 0.2).clamp_length_max(120.0)
+}
+
+fn spawn_arrow(
+    commands: &mut Commands,
+    arms: &ArmsAssets,
+    from: Vec3,
+    vel: Vec3,
+    owner: Option<u64>,
+) {
+    commands.spawn((
+        Arrow {
+            vel,
+            owner,
+            life: 8.0,
+            flying: true,
+        },
+        Mesh3d(arms.arrow.clone()),
+        MeshMaterial3d(arms.wood.clone()),
+        Transform::from_translation(from).looking_to(vel.normalize_or(Vec3::NEG_Z), Vec3::Y),
+    ));
+    sound::play(commands, Sfx::BowRelease, owner.map(|_| from), 0.65);
+}
+
+fn fly_arrows(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut targets: Targets,
+    mut arrows: Query<
+        (Entity, &mut Arrow, &mut Transform),
+        (
+            Without<Player>,
+            Without<Pedestrian>,
+            Without<Cop>,
+            Without<RemotePlayer>,
+        ),
+    >,
+) {
+    let dt = time.delta_secs().min(0.1);
+    for (entity, mut arrow, mut tf) in &mut arrows {
+        arrow.life -= dt;
+        if arrow.life <= 0.0 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        if !arrow.flying {
+            continue;
+        }
+        arrow.vel.y -= ARROW_GRAVITY * dt;
+        let step = arrow.vel * dt;
+        let len = step.length();
+        if len < 1e-4 {
+            continue;
+        }
+        let dir = step / len;
+        let (dist, target) = targets.trace(tf.translation, dir, len, arrow.owner);
+        tf.translation += dir * dist;
+        tf.look_to(dir, Vec3::Y);
+        if target != Target::Nothing {
+            let speed = arrow.vel.length();
+            targets.strike(
+                target,
+                dir,
+                speed * 0.48,
+                speed * 0.32,
+                speed * 0.50,
+                speed * 0.13,
+                arrow.owner,
+            );
+            sound::play(&mut commands, Sfx::Clink, Some(tf.translation), 0.3);
+            if target.is_flesh() || matches!(target, Target::Car(_)) {
+                commands.entity(entity).despawn();
+            } else {
+                arrow.flying = false;
+                arrow.life = 4.0;
+            }
+        }
+    }
+}
+
 /// Uses whatever you're holding (the bazooka fires in weapons.rs).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn fire(
     mut commands: Commands,
     time: Res<Time>,
-    (keys, mouse, pad, look, wheel): (
+    (keys, mouse, pad, look, wheel, menu): (
         Res<ButtonInput<KeyCode>>,
         Res<ButtonInput<MouseButton>>,
         Res<crate::pad::Pad>,
         Res<MouseLook>,
         Res<Wheel>,
+        Res<crate::menu::Menu>,
     ),
     (fx, arms): (Res<FxAssets>, Res<ArmsAssets>),
     mut armory: ResMut<Armory>,
@@ -658,6 +849,7 @@ fn fire(
     mut shake: ResMut<Shake>,
     mut infamy: ResMut<crate::police::Infamy>,
     camera: Single<&Transform, With<Camera3d>>,
+    scope: Res<Scope>,
     mut targets: Targets,
 ) {
     let dt = time.delta_secs();
@@ -666,21 +858,50 @@ fn fire(
     let w = armory.weapon;
     let held = keys.pressed(KeyCode::KeyF) || (look.captured && mouse.pressed(MouseButton::Middle)) || pad.attack_held || armory.auto_trigger;
     let pressed = keys.just_pressed(KeyCode::KeyF) || (look.captured && mouse.just_pressed(MouseButton::Middle)) || pad.attack || armory.auto_trigger;
-    let want = if w.automatic() { held } else { pressed };
+    let mut want = if w.automatic() { held } else { pressed };
     let (ppos, pvel, dead, arms_left) = {
         let (p, tf, inj) = &*targets.player;
         (tf.translation, p.vel, inj.is_dead(), inj.arms())
     };
-    if !want || wheel.open || w == Weapon::Bazooka || armory.cooldown > 0.0 || dead || arms_left == 0 {
+    if wheel.open || menu.open || dead || arms_left == 0 {
+        armory.drawing = false;
+        armory.draw = 0.0;
         return;
     }
+    let mut charge = 0.0;
+    if w == Weapon::Bow {
+        if held && armory.cooldown == 0.0 {
+            armory.drawing = true;
+            armory.draw = (armory.draw + dt).min(BOW_DRAW_TIME);
+            return;
+        }
+        want = armory.drawing && !held;
+        charge = armory.draw_fraction();
+        armory.drawing = false;
+        armory.draw = 0.0;
+    }
+    if !want || w == Weapon::Bazooka || armory.cooldown > 0.0 { return; }
     armory.cooldown = w.cooldown();
     infamy.crime(w.crime());
     juice.kick += w.recoil();
     shake.0 = shake.0.max(w.recoil() * 4.0);
-    let (from, dir) = weapons::aim_shot(&targets.city, &camera, ppos);
+    let (from, dir) = if scope.sniper() {
+        let dir = camera.forward().as_vec3();
+        (ppos + Vec3::Y * 1.2 + dir * 0.65, dir)
+    } else if scope.active {
+        let fwd=camera.forward().as_vec3();
+        let from=ppos+Vec3::Y*0.9+camera.right().as_vec3()*0.35+fwd*0.8;
+        let (dist,_)=targets.trace(camera.translation,fwd,1200.0,None);
+        let dir=(camera.translation+fwd*dist-from).normalize_or(fwd);
+        (from,if dir.dot(fwd)>0.0 { dir } else { fwd })
+    } else { weapons::aim_shot(&targets.city, &camera, ppos) };
     let mut rng = rand::rng();
     match w {
+        Weapon::Bow => {
+            let vel = arrow_velocity(dir,charge,pvel);
+            spawn_arrow(&mut commands,&arms,from,vel,None);
+            outbox.0.push(NetEvent::Shot { weapon: w as u8, seed: 0, from, dir: vel });
+        }
         Weapon::Grenade => {
             let id = launcher.next_id();
             // A little above where you aim, so it lands about there, carried along by you.
@@ -713,6 +934,7 @@ fn remote_shots(mut commands: Commands, mut inbox: ResMut<ShotInbox>, fx: Res<Fx
         };
         match w {
             Weapon::Bazooka => {}
+            Weapon::Bow => spawn_arrow(&mut commands,&arms,from,dir,Some(peer)),
             Weapon::Grenade => {
                 spawn_grenade(&mut commands, &arms, from, dir, Some(peer), seed);
                 sound::play(&mut commands, Sfx::GrappleFire, Some(from), 0.4);
@@ -870,11 +1092,16 @@ fn hold(
     mut armory: ResMut<Armory>,
     arms: Res<ArmsAssets>,
     hand: Res<crate::RightHand>,
+    scope: Res<Scope>,
     player: Single<&Injuries, With<Player>>,
-    camera: Single<&Transform, (With<Camera3d>, Without<Held>, Without<GunPart>, Without<BladePart>)>,
+    camera: Single<&Transform, (With<Camera3d>, Without<Held>, Without<GunPart>, Without<BladePart>, Without<BowPart>, Without<BowString>, Without<NockedArrow>)>,
     held: Single<(Entity, &mut Transform, &mut Visibility), With<Held>>,
-    mut gun: Single<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<GunPart>, Without<Held>)>,
-    mut blade: Single<&mut Visibility, (With<BladePart>, Without<Held>, Without<GunPart>)>,
+    mut gun: Single<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<GunPart>, Without<Held>, Without<BowPart>, Without<BowString>, Without<NockedArrow>, Without<BladePart>)>,
+    mut blade: Single<&mut Visibility, (With<BladePart>, Without<Held>, Without<GunPart>, Without<BowPart>, Without<BowString>, Without<NockedArrow>)>,
+    mut bow: Single<&mut Visibility, (With<BowPart>, Without<Held>, Without<GunPart>, Without<BladePart>, Without<BowString>, Without<NockedArrow>)>,
+    mut strings: Query<(&BowString, &mut Transform, &mut Visibility), (Without<Held>, Without<GunPart>, Without<BladePart>, Without<BowPart>, Without<NockedArrow>, Without<Camera3d>)>,
+    mut nocked: Single<(&mut Transform, &mut Visibility), (With<NockedArrow>, Without<Held>, Without<GunPart>, Without<BladePart>, Without<BowPart>, Without<BowString>, Without<Camera3d>)>,
+
 ) {
     let (held_e, mut htf, mut hvis) = held.into_inner();
     let w = armory.weapon;
@@ -893,7 +1120,7 @@ fn hold(
         }
         _ => {}
     }
-    if player.is_dead() || player.arms() == 0 {
+    if player.is_dead() || player.arms() == 0 || scope.sniper() {
         *hvis = Visibility::Hidden;
         return;
     }
@@ -916,6 +1143,7 @@ fn hold(
         fwd
     };
     htf.look_to(point, if point.y.abs() > 0.95 { flat } else { Vec3::Y });
+    if w == Weapon::Bow { htf.rotation *= Quat::from_rotation_z(-0.22); }
     // (size, offset along the aim, material)
     let (size, along, up, mat) = match w {
         Weapon::Bazooka => (Vec3::new(0.18, 0.18, 1.2), 0.1, 0.12, &arms.olive),
@@ -925,6 +1153,7 @@ fn hold(
         Weapon::MachineGun => (Vec3::new(0.1, 0.18, 0.85), 0.3, 0.0, &arms.gun),
         Weapon::Sniper => (Vec3::new(0.07, 0.12, 1.35), 0.45, 0.0, &arms.gun),
         Weapon::Lightsaber => (Vec3::new(0.06, 0.06, 0.28), 0.0, 0.0, &arms.gun),
+        Weapon::Bow => (Vec3::ZERO, 0.0, 0.0, &arms.wood),
     };
     let (gtf, gmat, gvis) = &mut *gun;
     gtf.scale = size;
@@ -939,6 +1168,20 @@ fn hold(
     }
     **gvis = if size != Vec3::ZERO || show_grenade { Visibility::Inherited } else { Visibility::Hidden };
     **blade = if saber_out { Visibility::Inherited } else { Visibility::Hidden };
+    let bow_vis = if w == Weapon::Bow { Visibility::Inherited } else { Visibility::Hidden };
+    **bow = bow_vis;
+    let center = Vec3::Z * (0.25 + 0.54 * armory.draw_fraction());
+    for (side, mut tf, mut vis) in &mut strings {
+        let tip = Vec3::new(0.0, side.0 * 0.71, 0.28);
+        let delta = tip - center;
+        *tf = Transform::from_translation((tip + center) * 0.5)
+            .with_rotation(Quat::from_rotation_arc(Vec3::Y, delta.normalize()))
+            .with_scale(Vec3::new(0.012, delta.length(), 0.012));
+        *vis = bow_vis;
+    }
+    nocked.0.translation = center - Vec3::Z * 0.9;
+    *nocked.1 = if w == Weapon::Bow && armory.cooldown == 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+
 }
 
 /// With GRAPPLE_AUTOPILOT=<dir> GRAPPLE_AUTOPILOT_TEST=arsenal: stand near someone, then
@@ -1027,236 +1270,9 @@ fn debug_arsenal(
     }
 }
 
-// ---------- the wheel ----------
-
-/// The weapon wheel: whether it's showing, and which weapon is under the pointer.
-#[derive(Resource, Default)]
-pub struct Wheel {
-    pub open: bool,
-    /// Opened from a controller (R3), so the right stick chooses.
-    by_pad: bool,
-    pointer: Vec2,
-    hover: Option<usize>,
-}
-
-#[derive(Component)]
-struct WheelRoot;
-
-#[derive(Component)]
-struct WheelSlot(usize);
-
-#[derive(Component)]
-struct WheelCaption;
-
-#[derive(Component)]
-struct WeaponLabel;
-
-/// Which slot is in direction `v` (screen space: x right, y down) from the middle.
-fn slot_towards(v: Vec2) -> usize {
-    let step = TAU / Weapon::ALL.len() as f32;
-    let angle = v.x.atan2(-v.y);
-    ((angle / step).round() as i32).rem_euclid(Weapon::ALL.len() as i32) as usize
-}
-
-/// Where slot `i` sits, from the middle of the wheel (px, y down). The first is at the top.
-fn slot_offset(i: usize) -> Vec2 {
-    let a = i as f32 * TAU / Weapon::ALL.len() as f32;
-    Vec2::new(a.sin(), -a.cos()) * SLOT_RADIUS
-}
-
-#[allow(clippy::too_many_arguments)]
-fn wheel_input(
-    keys: Res<ButtonInput<KeyCode>>,
-    motion: Res<AccumulatedMouseMotion>,
-    scroll: Res<AccumulatedMouseScroll>,
-    pad: Res<crate::pad::Pad>,
-    menu: Res<crate::menu::Menu>,
-    look: Res<MouseLook>,
-    mut wheel: ResMut<Wheel>,
-    mut armory: ResMut<Armory>,
-    mut scrolled: Local<f32>,
-) {
-    let n = Weapon::ALL.len();
-    if menu.open {
-        wheel.open = false;
-        return;
-    }
-    let current = Weapon::ALL.iter().position(|&w| w == armory.weapon).unwrap_or(0);
-    if !wheel.open && (keys.just_pressed(KeyCode::Tab) || pad.wheel) {
-        *wheel = Wheel { open: true, by_pad: pad.wheel, pointer: Vec2::ZERO, hover: None };
-        return;
-    }
-    if wheel.open {
-        let mut choose = false;
-        if wheel.by_pad {
-            // Right stick: up is up.
-            let stick = Vec2::new(pad.look.x, -pad.look.y);
-            if stick.length() > 0.5 {
-                wheel.hover = Some(slot_towards(stick));
-            } else if stick.length() < 0.2 && wheel.hover.is_some() {
-                choose = true;
-            }
-            choose |= pad.wheel;
-        } else {
-            wheel.pointer = (wheel.pointer + motion.delta).clamp_length_max(SLOT_RADIUS);
-            if wheel.pointer.length() > 30.0 {
-                wheel.hover = Some(slot_towards(wheel.pointer));
-            }
-            choose = !keys.pressed(KeyCode::Tab);
-        }
-        if choose {
-            if let Some(i) = wheel.hover {
-                armory.pick(Weapon::ALL[i]);
-            }
-            wheel.open = false;
-        }
-    }
-    // Number keys.
-    let digits = [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-        KeyCode::Digit5,
-        KeyCode::Digit6,
-        KeyCode::Digit7,
-    ];
-    for (i, k) in digits.iter().enumerate() {
-        if keys.just_pressed(*k) {
-            armory.pick(Weapon::ALL[i]);
-            wheel.open = false;
-        }
-    }
-    // The mouse wheel steps through them.
-    if look.captured && !wheel.open {
-        *scrolled += scroll.delta.y.clamp(-1.0, 1.0);
-        if scrolled.abs() >= 1.0 {
-            let step = if *scrolled > 0.0 { n - 1 } else { 1 };
-            armory.pick(Weapon::ALL[(current + step) % n]);
-            *scrolled = 0.0;
-        }
-    } else {
-        *scrolled = 0.0;
-    }
-}
-
-fn build_wheel(mut commands: Commands) {
-    let font = |px: f32| TextFont { font_size: FontSize::Px(px), ..default() };
-    commands.spawn((
-        WeaponLabel,
-        Text::new(""),
-        font(20.0),
-        Node {
-            position_type: PositionType::Absolute,
-            bottom: Val::Px(10.0),
-            right: Val::Px(12.0),
-            ..default()
-        },
-    ));
-    commands
-        .spawn((
-            WheelRoot,
-            Node {
-                position_type: PositionType::Absolute,
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            GlobalZIndex(5),
-            Visibility::Hidden,
-        ))
-        .with_children(|root| {
-            root.spawn((
-                Node {
-                    width: Val::Px(WHEEL_SIZE),
-                    height: Val::Px(WHEEL_SIZE),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    border_radius: BorderRadius::MAX,
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.04, 0.06, 0.09, 0.6)),
-            ))
-            .with_children(|disc| {
-                disc.spawn((
-                    WheelCaption,
-                    Text::new(""),
-                    font(14.0),
-                    Node { max_width: Val::Px(150.0), ..default() },
-                ));
-                for (i, w) in Weapon::ALL.iter().enumerate() {
-                    let at = Vec2::splat(WHEEL_SIZE * 0.5) + slot_offset(i) - SLOT_SIZE * 0.5;
-                    disc.spawn((
-                        WheelSlot(i),
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(at.x),
-                            top: Val::Px(at.y),
-                            width: Val::Px(SLOT_SIZE.x),
-                            height: Val::Px(SLOT_SIZE.y),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            border_radius: BorderRadius::all(Val::Px(8.0)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::NONE),
-                    ))
-                    .with_children(|slot| {
-                        slot.spawn((Text::new(format!("{} {}", i + 1, w.name())), font(14.0)));
-                    });
-                }
-            });
-        });
-}
-
-#[allow(clippy::type_complexity)]
-fn show_wheel(
-    wheel: Res<Wheel>,
-    armory: Res<Armory>,
-    mut root: Single<&mut Visibility, With<WheelRoot>>,
-    mut slots: Query<(&WheelSlot, &mut BackgroundColor)>,
-    mut caption: Single<&mut Text, (With<WheelCaption>, Without<WeaponLabel>)>,
-    mut label: Single<&mut Text, (With<WeaponLabel>, Without<WheelCaption>)>,
-) {
-    let w = armory.weapon;
-    let want = format!("[{}] {}", Weapon::ALL.iter().position(|&x| x == w).unwrap_or(0) + 1, w.name());
-    if label.0 != want {
-        label.0 = want;
-    }
-    **root = if wheel.open { Visibility::Visible } else { Visibility::Hidden };
-    if !wheel.open {
-        return;
-    }
-    for (slot, mut bg) in &mut slots {
-        let it = Weapon::ALL[slot.0];
-        bg.0 = if wheel.hover == Some(slot.0) {
-            Color::srgba(0.95, 0.75, 0.25, 0.9)
-        } else if it == w {
-            Color::srgba(0.3, 0.5, 0.65, 0.8)
-        } else {
-            Color::srgba(0.12, 0.15, 0.2, 0.8)
-        };
-    }
-    let shown = wheel.hover.map_or(w, |i| Weapon::ALL[i]);
-    let text = format!("{}\n{}", shown.name(), shown.blurb());
-    if caption.0 != text {
-        caption.0 = text;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wheel_slots_point_the_right_way() {
-        for i in 0..Weapon::ALL.len() {
-            assert_eq!(slot_towards(slot_offset(i)), i);
-        }
-        assert_eq!(slot_towards(Vec2::new(0.0, -1.0)), 0, "up is the first slot");
-    }
 
     #[test]
     fn weapons_round_trip_as_numbers() {
@@ -1264,6 +1280,14 @@ mod tests {
             assert_eq!(Weapon::from_u8(w as u8), Some(w));
         }
         assert_eq!(Weapon::from_u8(Weapon::ALL.len() as u8), None);
+    }
+
+    #[test]
+    fn bow_draw_changes_arrow_velocity() {
+        let weak=arrow_velocity(Vec3::Z,0.0,Vec3::ZERO);
+        let full=arrow_velocity(Vec3::Z,1.0,Vec3::ZERO);
+        assert!(full.length()>weak.length()*3.0);
+        assert_eq!(full,arrow_velocity(Vec3::Z,2.0,Vec3::ZERO));
     }
 
     #[test]

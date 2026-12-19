@@ -74,10 +74,11 @@ pub enum Sfx {
     SaberSwing,
     SaberHit,
     Canopy,
+    BowRelease,
 }
 
 impl Sfx {
-    const ALL: [Sfx; 29] = [
+    const ALL: [Sfx; 30] = [
         Sfx::Wind,
         Sfx::Reel,
         Sfx::RocketHiss,
@@ -107,6 +108,7 @@ impl Sfx {
         Sfx::SaberSwing,
         Sfx::SaberHit,
         Sfx::Canopy,
+        Sfx::BowRelease,
     ];
 
     /// How far away (m) a positional sound stays at full volume; beyond that it falls off
@@ -169,6 +171,7 @@ impl Sfx {
             Sfx::SaberSwing => saber_swing(),
             Sfx::SaberHit => saber_hit(),
             Sfx::Canopy => canopy(),
+            Sfx::BowRelease => bow_release(),
         }
     }
 }
@@ -713,6 +716,16 @@ mod synth {
             let catch = (t - 0.08).max(0.0);
             let whump = lp.low(n.next(), 400.0) * swell(catch, 0.02, 9.0) * 2.5 * (t > 0.08) as u8 as f32;
             rustle + whump + osc.run(sweep(catch, 95.0, 55.0, 8.0)) * swell(catch, 0.02, 10.0) * 0.5 * (t > 0.08) as u8 as f32
+        })
+    }
+
+    /// A plucked string and a short rush of the arrow.
+    pub fn bow_release() -> Vec<f32> {
+        let (mut n, mut bp, mut osc, mut harmonic) = (Noise::new(139), Svf::default(), Osc::default(), Osc::default());
+        render(0.22, |t| {
+            let pluck = osc.run(sweep(t, 260.0, 180.0, 40.0)) * decay(t, 21.0);
+            let ring = harmonic.run(720.0) * decay(t, 38.0) * 0.32;
+            pluck * 0.8 + ring + bp.band(n.next(), 3400.0, 0.8) * decay(t, 40.0) * 0.7
         })
     }
 

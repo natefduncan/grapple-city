@@ -23,7 +23,27 @@ pub struct LodPlugin;
 
 impl Plugin for LodPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PostUpdate, tag.before(bevy::camera::visibility::VisibilitySystems::CheckVisibility));
+        app.add_systems(PostUpdate, (tag, zoom_ranges).chain().before(bevy::camera::visibility::VisibilitySystems::CheckVisibility));
+    }
+}
+
+/// The normal draw distance for actors that can be seen through the sniper optic.
+#[derive(Component)]
+struct ZoomRange((f32, f32));
+const SNIPER_RANGE: (f32, f32) = (1150.0, 1250.0);
+
+fn zoom_ranges(
+    scope: Res<crate::weapon_ui::Scope>,
+    mut last: Local<bool>,
+    mut ranges: Query<(&ZoomRange, &mut VisibilityRange)>,
+) {
+    let zoom = scope.sniper();
+    if zoom == *last {
+        return;
+    }
+    *last = zoom;
+    for (normal, mut visible) in &mut ranges {
+        *visible = range(if zoom { SNIPER_RANGE } else { normal.0 });
     }
 }
 
@@ -34,6 +54,7 @@ fn range((a, b): (f32, f32)) -> VisibilityRange {
 #[allow(clippy::type_complexity)]
 fn tag(
     mut commands: Commands,
+    scope: Res<crate::weapon_ui::Scope>,
     new: Query<(Entity, &Transform), (Added<Mesh3d>, Without<VisibilityRange>)>,
     parents: Query<&ChildOf>,
     kinds: Query<(Has<Pedestrian>, Has<Car>, Has<Bird>, Has<Debris>, Has<Rubble>, Has<Cop>, Has<Critter>)>,
@@ -51,11 +72,11 @@ fn tag(
         };
         let mut ec = commands.entity(e);
         if ped {
-            ec.try_insert(range(PEOPLE));
+            ec.try_insert((range(if scope.sniper() { SNIPER_RANGE } else { PEOPLE }), ZoomRange(PEOPLE)));
         } else if car {
-            ec.try_insert(range(CARS));
+            ec.try_insert((range(if scope.sniper() { SNIPER_RANGE } else { CARS }), ZoomRange(CARS)));
         } else if bird {
-            ec.try_insert((range(BIRDS), NotShadowCaster));
+            ec.try_insert((range(if scope.sniper() { SNIPER_RANGE } else { BIRDS }), ZoomRange(BIRDS), NotShadowCaster));
         } else if debris {
             ec.try_insert((range(DEBRIS), NotShadowCaster));
         } else if rubble {
@@ -63,7 +84,7 @@ fn tag(
                 ec.try_insert((range(SMALL_RUBBLE), NotShadowCaster));
             }
         } else {
-            ec.try_insert(range(COPS));
+            ec.try_insert((range(if scope.sniper() { SNIPER_RANGE } else { COPS }), ZoomRange(COPS)));
         }
     }
 }

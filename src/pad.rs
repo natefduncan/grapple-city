@@ -53,7 +53,10 @@ pub struct Pad {
     pub attack_held: bool,
     /// Open (or close) the weapon wheel: just pressed.
     pub wheel: bool,
+    pub zoom_in: bool,
+    pub zoom_out: bool,
     pub jump: bool,
+    pub brake: bool,
     pub sprint: bool,
     pub respawn: bool,
     pub fullscreen: bool,
@@ -94,13 +97,18 @@ pub(crate) fn read_pads(
         pad.attack |= g.just_pressed(GamepadButton::RightTrigger);
         pad.attack_held |= g.pressed(GamepadButton::RightTrigger);
         pad.wheel |= g.just_pressed(GamepadButton::RightThumb);
+        if g.pressed(GamepadButton::East) {
+            pad.zoom_in |= g.just_pressed(GamepadButton::DPadUp);
+            pad.zoom_out |= g.just_pressed(GamepadButton::DPadDown);
+        }
         pad.jump |= g.just_pressed(GamepadButton::South);
+        pad.brake |= g.pressed(GamepadButton::South);
         pad.sprint |= g.pressed(GamepadButton::LeftTrigger) || g.pressed(GamepadButton::LeftThumb);
         pad.respawn |= g.just_pressed(GamepadButton::North);
         pad.fullscreen |= g.just_pressed(GamepadButton::Select);
-        pad.trick[0] |= g.just_pressed(GamepadButton::DPadUp);
+        pad.trick[0] |= !g.pressed(GamepadButton::East) && g.just_pressed(GamepadButton::DPadUp);
         pad.trick[1] |= g.just_pressed(GamepadButton::DPadLeft) || g.just_pressed(GamepadButton::DPadRight);
-        pad.trick[2] |= g.just_pressed(GamepadButton::DPadDown);
+        pad.trick[2] |= !g.pressed(GamepadButton::East) && g.just_pressed(GamepadButton::DPadDown);
         pad.canopy |= g.just_pressed(GamepadButton::LeftThumb);
     }
     pad.move_dir = pad.move_dir.clamp_length_max(1.0);

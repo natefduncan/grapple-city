@@ -25,15 +25,20 @@ use crate::{
     net::{NetEvent, Outbox, RemotePlayer},
     pad::Pad,
     planes::{self, PlaneAssets},
+    regions::{self, Boat, BoatFleet},
     streets::{ground_height, push_sphere_out_of_aabb},
     traffic::{self, Car, CarAssets, CarBox, CarColliders, CarHits, CarRespawns},
     weapons::Blasts,
-    world::{GoneIn, Shared, GONE_CAR, GONE_PARKED},
+    world::{GoneIn, Shared, GONE_CAR, GONE_PARKED, GONE_BOAT},
     Player, PlayerBody, GRAVITY,
 };
 
 pub const RIDE_CAR: u8 = 1;
 pub const RIDE_PLANE: u8 = 2;
+pub const RIDE_BOAT: u8 = 3;
+const BOAT_REACH: f32 = 8.0;
+const BOAT_SPEED: f32 = 26.0;
+const BOAT_HEALTH: f32 = 100.0;
 
 /// How close you have to be to get in.
 const CAR_REACH: f32 = 4.5;
@@ -134,6 +139,7 @@ impl Plugin for VehiclesPlugin {
                     .chain()
                     .after(crate::grapple_input)
                     .after(traffic::drive_cars)
+                    .after(regions::animate_boats)
                     .before(crate::simulate),
             )
             .add_systems(Update, absorb.after(crate::simulate).before(crate::pedestrians::collide))
@@ -143,7 +149,7 @@ impl Plugin for VehiclesPlugin {
 
 /// Where the player sits, relative to the vehicle's Transform.
 fn seat(kind: u8) -> Vec3 {
-    if kind == RIDE_CAR { Vec3::Y * 1.0 } else { Vec3::ZERO }
+    match kind { RIDE_CAR | RIDE_BOAT => Vec3::Y, _ => Vec3::ZERO }
 }
 
 fn yaw_of(rot: Quat) -> f32 {
@@ -165,11 +171,13 @@ fn enter_exit(
     mut outbox: ResMut<Outbox>,
     mut respawns: ResMut<CarRespawns>,
     mut returning: ResMut<ParkedReturn>,
+    mut boat_fleet: ResMut<BoatFleet>,
     mut infamy: ResMut<crate::police::Infamy>,
     mut player: Single<(&mut Player, &mut Transform, &mut Injuries)>,
     mut body: Single<&mut Visibility, With<PlayerBody>>,
     cars: Query<(Entity, &Car, &Transform), Without<Player>>,
     parked: Query<(Entity, &Parked, &Transform), Without<Player>>,
+    boats: Query<(Entity, &Boat, &Transform), Without<Player>>,
     mut driven: Query<(Entity, &mut Driven, &Transform), Without<Player>>,
 ) {
     let pressed = keys.just_pressed(KeyCode::KeyG) || gamepads.iter().any(|g| g.just_pressed(GamepadButton::West));
@@ -197,6 +205,7 @@ fn enter_exit(
     enum Pick {
         Car(Entity),
         Parked(Entity, u8),
+        Boat(Entity),
         Driven(Entity),
     }
     let mut best: Option<(f32, Pick)> = None;
@@ -211,8 +220,12 @@ fn enter_exit(
     for (e, spot, tf) in &parked {
         consider(tf.translation.distance(me), PLANE_REACH, Pick::Parked(e, spot.0));
     }
+    for (e, _, tf) in &boats {
+        consider(tf.translation.distance(me), BOAT_REACH, Pick::Boat(e));
+    }
     for (e, d, tf) in &driven {
-        consider(tf.translation.distance(me), if d.kind == RIDE_CAR { CAR_REACH } else { PLANE_REACH }, Pick::Driven(e));
+        let reach=match d.kind { RIDE_CAR => CAR_REACH, RIDE_BOAT => BOAT_REACH, _ => PLANE_REACH };
+        consider(tf.translation.distance(me), reach, Pick::Driven(e));
     }
     let Some((_, pick)) = best else {
         return;
@@ -257,6 +270,19 @@ fn enter_exit(
             info!("stole the plane parked at spot {spot}");
             infamy.crime(crate::police::CRIME_STEAL);
             (e, RideInfo { kind: RIDE_PLANE, model: 0, paint: spot, rot: tf.rotation })
+        }
+        Pick::Boat(e) => {
+            let Ok((_,boat,tf))=boats.get(e) else { return; };
+            let (id,model,paint,vel)=(boat.id,boat.model,boat.paint,boat.vel);
+            boat_fleet.taken(id);
+            outbox.0.push(NetEvent::Gone { what:GONE_BOAT,id,vel:Vec3::ZERO });
+            commands.entity(e).remove::<Boat>().insert(Driven {
+                kind:RIDE_BOAT,model,paint,vel,health:BOAT_HEALTH,half:Vec3::new(1.35,0.5,3.7),
+                yaw:yaw_of(tf.rotation),speed:0.0,dir:tf.rotation*Vec3::NEG_Z,grounded:true,idle:0.0,
+            });
+            infamy.crime(crate::police::CRIME_STEAL);
+            info!("stole boat {id}");
+            (e,RideInfo { kind:RIDE_BOAT,model,paint,rot:tf.rotation })
         }
         Pick::Driven(e) => {
             let Ok((_, mut d, tf)) = driven.get_mut(e) else {
@@ -321,9 +347,11 @@ fn drive(
     if steer == 0.0 {
         steer = pad.move_dir.x;
     }
-    let handbrake = keys.pressed(KeyCode::Space);
+    let handbrake = keys.pressed(KeyCode::Space) || pad.brake;
     let look = camera.forward().as_vec3();
 
+    // A just-taken boat had an ambient collider earlier this frame.
+    colliders.0.retain(|b| !driven.contains(b.entity));
     let others: Vec<CarBox> = colliders.0.clone();
     let mut lost = Vec::new();
     for (e, mut d, mut tf) in &mut driven {
@@ -337,6 +365,10 @@ fn drive(
         let wrecked = if d.kind == RIDE_CAR {
             drive_car(&mut d, &mut tf, throttle, steer, handbrake, dt, &city, &others, e, &mut hits);
             colliders.0.push(CarBox { center: tf.translation + tf.rotation * Vec3::Y * d.half.y, rot: tf.rotation, half: d.half, vel: d.vel, entity: e });
+            d.health <= 0.0
+        } else if d.kind == RIDE_BOAT {
+            drive_boat(&mut d,&mut tf,throttle,steer,handbrake,dt,&city,&others,e,&mut hits);
+            regions::boat_colliders(e,&tf,d.vel,d.model,&mut colliders);
             d.health <= 0.0
         } else {
             let crashed = fly_plane(&mut d, &mut tf, if ours { Some((throttle, look)) } else { None }, dt, &city);
@@ -468,6 +500,114 @@ fn drive_car(
     tf.rotation = tf.rotation.slerp(Quat::from_rotation_y(d.yaw) * Quat::from_rotation_x(pitch), (10.0 * dt).min(1.0));
 }
 
+/// Enough water beneath the entire hull, including when passing under a bridge.
+fn navigable(pos: Vec3, rot: Quat) -> bool {
+    const PROBES: [Vec3; 6] = [
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, -4.7),
+        Vec3::new(-1.5, 0.0, -1.5),
+        Vec3::new(1.5, 0.0, -1.5),
+        Vec3::new(-1.35, 0.0, 3.4),
+        Vec3::new(1.35, 0.0, 3.4),
+    ];
+    PROBES
+        .iter()
+        .all(|p| regions::water_depth((pos + rot * p).xz()) > 0.65)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_boat(
+    d: &mut Driven,
+    tf: &mut Transform,
+    throttle: f32,
+    steer: f32,
+    brake: bool,
+    dt: f32,
+    city: &City,
+    others: &[CarBox],
+    entity: Entity,
+    hits: &mut CarHits,
+) {
+    let fwd = forward(d.yaw);
+    let mut speed = d.vel.dot(fwd);
+    let target = if brake {
+        0.0
+    } else if throttle >= 0.0 {
+        BOAT_SPEED * throttle
+    } else {
+        8.0 * throttle
+    };
+    let rate = if brake {
+        16.0
+    } else if throttle.abs() > 0.01 {
+        9.0
+    } else {
+        3.0
+    };
+    speed += (target - speed).clamp(-rate * dt, rate * dt);
+    let old_yaw = d.yaw;
+    let turn = (speed.abs() / 8.0).clamp(0.2, 1.0) * 1.15;
+    d.yaw -= steer * turn * dt * if speed < -0.2 { -1.0 } else { 1.0 };
+    let rot = Quat::from_rotation_y(d.yaw);
+    if !navigable(tf.translation, rot) {
+        d.yaw = old_yaw;
+    }
+    let rot = Quat::from_rotation_y(d.yaw);
+    let fwd = forward(d.yaw);
+    // Water resistance quickly damps sideways drift while allowing smooth turns.
+    let sideways = d.vel - fwd * d.vel.dot(fwd);
+    d.vel = fwd * speed + sideways.with_y(0.0) * (-4.0 * dt).exp();
+    let next = (tf.translation + d.vel * dt).with_y(regions::WATER);
+    if !navigable(next, rot) {
+        d.health -= (speed.abs() - 8.0).max(0.0) * 1.2;
+        d.vel = Vec3::ZERO;
+        // Stay afloat and permit reversing/turning away from the bank.
+        tf.rotation = rot;
+        return;
+    }
+    // Test the hull's ends against other vehicles and solid structures that reach it.
+    let mut pos = next;
+    for offset in [-2.6, 0.0, 2.6] {
+        let c = pos + fwd * offset + Vec3::Y * 0.15;
+        for &(lo, hi) in city.boxes_near(c) {
+            // A bridge deck high above the water is safe to sail underneath.
+            if hi.y < c.y - 0.45 || lo.y > c.y + 0.5 {
+                continue;
+            }
+            if let Some((fixed, n)) = push_sphere_out_of_aabb(c, 1.25, lo, hi) {
+                let into = d.vel.dot(n.with_y(0.0));
+                if into < 0.0 {
+                    d.health -= (-into - 7.0).max(0.0) * 2.0;
+                    d.vel -= n.with_y(0.0) * into;
+                }
+                pos += (fixed - c).with_y(0.0);
+            }
+        }
+        for other in others
+            .iter()
+            .filter(|b| b.entity != entity && b.center.y < regions::WATER + 2.0)
+        {
+            if let Some((fixed, n)) = other.push_sphere(c, 1.25) {
+                let horizontal = n.with_y(0.0).normalize_or_zero();
+                let into = (d.vel - other.vel).dot(horizontal);
+                if into < 0.0 {
+                    hits.0.push((other.entity, -into, d.vel));
+                    d.health -= (-into - 8.0).max(0.0) * 2.0;
+                    d.vel -= horizontal * into;
+                }
+                pos += (fixed - c).with_y(0.0);
+            }
+        }
+    }
+    if navigable(pos, rot) {
+        tf.translation = pos.with_y(regions::WATER);
+    } else {
+        d.vel = Vec3::ZERO;
+    }
+    tf.rotation = rot;
+    d.grounded = true;
+}
+
 /// Arcade flight: heads where the camera looks. Returns whether it crashed.
 fn fly_plane(d: &mut Driven, tf: &mut Transform, control: Option<(f32, Vec3)>, dt: f32, city: &City) -> bool {
     let mut dir = d.dir.normalize_or(tf.rotation * Vec3::NEG_Z);
@@ -548,11 +688,17 @@ fn absorb(
         return;
     };
     let (p, ptf) = *player;
-    let share = if d.kind == RIDE_CAR { ROPE_SHARE_CAR } else { ROPE_SHARE_PLANE };
+    let share = match d.kind { RIDE_CAR => ROPE_SHARE_CAR, RIDE_BOAT => 0.14, _ => ROPE_SHARE_PLANE };
     let dv = p.vel - ride.vel;
     let dx = ptf.translation - ride.pos;
     d.vel += dv * share;
-    tf.translation += dx * share;
+    if d.kind == RIDE_BOAT {
+        let next=tf.translation+dx.with_y(0.0)*share;
+        if navigable(next,tf.rotation) { tf.translation=next; }
+        d.vel.y=0.0;
+    } else {
+        tf.translation += dx * share;
+    }
     if d.kind == RIDE_PLANE {
         d.speed = d.vel.length();
     } else if dv.y * share > 2.0 {
@@ -578,7 +724,7 @@ fn damage_driven(
         if d.health <= 0.0 {
             continue;
         }
-        let k = if d.kind == RIDE_CAR { 0.1 } else { 0.02 };
+        let k = match d.kind { RIDE_CAR => 0.1, RIDE_BOAT => 0.05, _ => 0.02 };
         d.vel += vel * k;
         d.health -= (impact - 8.0).max(0.0) * 2.5;
         if d.health <= 0.0 {
@@ -710,6 +856,7 @@ fn prompt(
     player: Single<&Transform, With<Player>>,
     cars: Query<&Transform, With<Car>>,
     parked: Query<&Transform, With<Parked>>,
+    boats: Query<&Transform, With<Boat>>,
     driven: Query<(&Transform, &Driven)>,
     mut text: Single<&mut Text, With<Prompt>>,
 ) {
@@ -717,6 +864,8 @@ fn prompt(
     let want = if let Some(r) = riding.info() {
         if r.kind == RIDE_CAR {
             "G / Square: get out   |   W/S drive, A/D steer, Space handbrake"
+        } else if r.kind == RIDE_BOAT {
+            "G / Square: get out   |   W/S throttle, A/D steer, Space brake"
         } else {
             "G / Square: get out   |   W/S throttle, fly where you look"
         }
@@ -726,6 +875,8 @@ fn prompt(
         "G / Square: steal car"
     } else if parked.iter().chain(driven.iter().filter(|(_, d)| d.kind == RIDE_PLANE).map(|(t, _)| t)).any(|t| t.translation.distance(me) < PLANE_REACH) {
         "G / Square: steal plane"
+    } else if boats.iter().chain(driven.iter().filter(|(_,d)| d.kind==RIDE_BOAT).map(|(t,_)| t)).any(|t| t.translation.distance(me)<BOAT_REACH) {
+        "G / Square: drive boat"
     } else {
         ""
     };
@@ -739,6 +890,7 @@ fn remote_rides(
     mut commands: Commands,
     car_assets: Option<Res<CarAssets>>,
     plane_assets: Option<Res<PlaneAssets>>,
+    boat_assets: Option<Res<BoatFleet>>,
     remotes: Query<(Entity, &RemotePlayer, &Transform)>,
     mut visuals: Query<&mut Transform, (With<RideVisual>, Without<RemotePlayer>)>,
     mut bodies: Query<&mut Visibility, Without<RideVisual>>,
@@ -773,6 +925,8 @@ fn remote_rides(
                 let visual = commands.spawn((RideVisual, Transform::from_translation(at).with_rotation(info.rot), Visibility::default())).id();
                 let ok = if info.kind == RIDE_CAR {
                     car_assets.as_ref().is_some_and(|a| traffic::car_visual(&mut commands, a, visual, info.model, info.paint))
+                } else if info.kind == RIDE_BOAT {
+                    if let Some(a)=&boat_assets { a.visual(&mut commands,visual,info.model,info.paint); true } else { false }
                 } else if let Some(a) = &plane_assets {
                     planes::plane_visual(&mut commands, a, visual, info.paint);
                     true
@@ -908,5 +1062,74 @@ pub fn debug_steal(
             stage.0 = 11;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod boat_tests {
+    use super::*;
+
+    #[test]
+    fn boat_floats_through_city_bridges_and_stops_at_banks() {
+        let straight = Quat::IDENTITY;
+        for i in 0..=crate::BLOCKS {
+            let z = crate::streets::street_line(i);
+            assert!(navigable(
+                Vec3::new(regions::RIVER_X, regions::WATER, z),
+                straight
+            ));
+        }
+        assert!(!navigable(
+            Vec3::new(regions::RIVER_X + 14.0, regions::WATER, 0.0),
+            straight
+        ));
+        assert!(!navigable(Vec3::new(0.0, regions::WATER, 0.0), straight));
+        let city = crate::city::test_city();
+        let mut d = Driven {
+            kind: RIDE_BOAT,
+            model: 0,
+            paint: 0,
+            vel: Vec3::ZERO,
+            health: BOAT_HEALTH,
+            half: Vec3::new(1.35, 0.5, 3.7),
+            yaw: 0.0,
+            speed: 0.0,
+            dir: Vec3::NEG_Z,
+            grounded: true,
+            idle: 0.0,
+        };
+        let mut tf = Transform::from_xyz(regions::RIVER_X, regions::WATER, 100.0);
+        let mut hits = CarHits::default();
+        for _ in 0..300 {
+            drive_boat(
+                &mut d,
+                &mut tf,
+                1.0,
+                0.0,
+                false,
+                0.02,
+                &city,
+                &[],
+                Entity::PLACEHOLDER,
+                &mut hits,
+            );
+        }
+        assert!(tf.translation.z < 20.0 && d.vel.length() > 20.0);
+        assert_eq!(tf.translation.y, regions::WATER);
+        for _ in 0..180 {
+            drive_boat(
+                &mut d,
+                &mut tf,
+                0.0,
+                0.0,
+                true,
+                0.02,
+                &city,
+                &[],
+                Entity::PLACEHOLDER,
+                &mut hits,
+            );
+        }
+        assert!(d.vel.length() < 0.1);
     }
 }
