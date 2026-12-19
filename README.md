@@ -73,6 +73,7 @@ cargo test
 | Space        | Jump; wall jump while wall running                            |
 | F or middle mouse | Fire the bazooka (works while swinging)                  |
 | R            | Respawn                                                       |
+| M            | Mute / unmute                                                 |
 | F11          | Toggle fullscreen                                             |
 
 ### Controller
@@ -103,6 +104,24 @@ downloadable skies come in). The game turns it into a cubemap when it starts and
 the fog to the colour just above the horizon. Swap in any other 2:1 PNG to change it;
 if the file is missing the game falls back to a flat sky. `cargo run` finds `assets/` in
 the project folder; to run the `.exe` on its own, keep an `assets/` folder next to it.
+
+## Sound
+
+Every sound effect is synthesised in code when the game starts (`src/sound.rs`), so
+there are no audio files. You hear the hook firing, biting and letting go, the rope
+reeling in, footsteps and wall runs, landings and crashes, lost limbs, wind that rises
+with your speed, rockets, explosions, collapsing buildings, crunching and wrecked cars,
+and splattered pedestrians. Sounds out in the city pan and fade with distance from the
+camera. M mutes; `GRAPPLE_MUTE=1` starts the game muted.
+
+To listen to the effects outside the game, write them out as WAV files:
+
+```sh
+GRAPPLE_SOUND_DUMP=/some/folder cargo test dump_wavs -- --ignored
+```
+
+Under WSL there is usually no audio device, so the game is silent there; use
+`run-windows.sh` to hear it.
 
 ## Destruction
 

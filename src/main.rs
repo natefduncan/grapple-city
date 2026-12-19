@@ -12,6 +12,7 @@
 //!   (wall run)   in the air, move fast along a wall while holding a direction
 //!   F / middle   fire the bazooka (see weapons.rs)
 //!   R            respawn
+//!   M            mute / unmute (see sound.rs)
 //!
 //! Controllers (PS4 DualShock and others) work too; see pad.rs for the layout.
 //!
@@ -38,6 +39,7 @@ mod net;
 mod pad;
 mod pedestrians;
 mod sky;
+mod sound;
 mod streets;
 mod traffic;
 mod voxels;
@@ -126,6 +128,7 @@ fn main() {
             world::WorldPlugin,
             pad::PadPlugin,
             sky::SkyPlugin,
+            sound::SoundPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -701,6 +704,8 @@ fn setup_player(
             ..default()
         },
         Transform::from_translation(SPAWN + Vec3::new(0.0, 3.0, 7.0)),
+        // Sounds out in the world are heard from the camera (see sound.rs).
+        SpatialListener::new(1.0),
     ));
 }
 
@@ -1069,6 +1074,7 @@ fn grapple_input(
 }
 
 fn simulate(
+    mut commands: Commands,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -1120,9 +1126,10 @@ fn simulate(
             if inj.jump_factor() > 0.0 {
                 p.vel.y = JUMP_SPEED * inj.jump_factor();
                 p.grounded = false;
+                sound::play(&mut commands, sound::Sfx::Jump, None, 0.35);
             }
-        } else if matches!(*grapple, Grapple::Idle) {
-            p.wall.try_jump(&mut p.vel, input);
+        } else if matches!(*grapple, Grapple::Idle) && p.wall.try_jump(&mut p.vel, input) {
+            sound::play(&mut commands, sound::Sfx::Jump, None, 0.45);
         }
     }
 

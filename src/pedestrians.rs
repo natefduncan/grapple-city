@@ -22,6 +22,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use crate::{
     debris::{self, DebrisAssets, Mayhem, MeshParts},
     net::{NetEvent, Outbox},
+    sound::{self, Sfx},
     tow::Kind,
     wire::{Reader, Writer},
     world::{self, Mirror, Shared, Shattered},
@@ -404,6 +405,7 @@ fn splatter(
 ) {
     debris::shatter(commands, parts, children, e, vel, 7.0, 0.18, rng);
     debris::burst(commands, assets, None, at, vel * 0.8, 14, 7.0, rng);
+    sound::play(commands, Sfx::Splat, Some(at), 0.8);
     commands.entity(e).despawn();
 }
 

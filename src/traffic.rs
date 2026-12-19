@@ -29,6 +29,7 @@ use crate::{
     debris::{self, DebrisAssets, Mayhem, MeshParts},
     net::{NetEvent, Outbox, RemotePlayer},
     pedestrians::{PedState, Pedestrian},
+    sound::{self, Sfx},
     streets::{ground_height, intersection, node_in_grid, push_sphere_out_of_aabb},
     tow::Kind,
     wire::{Reader, Writer},
@@ -424,6 +425,13 @@ fn spawn_car_entity(commands: &mut Commands, assets: &CarAssets, car: Car, tf: T
     });
 }
 
+/// The sound of a part being knocked off a car.
+fn crunch(commands: &mut Commands, parts: &MeshParts, part: Entity) {
+    if let Ok((_, _, at, _)) = parts.get(part) {
+        sound::play(commands, Sfx::CarCrunch, Some(at.translation()), 0.7);
+    }
+}
+
 /// Breaks a car up into flying pieces (it's despawned).
 fn wreck(
     commands: &mut Commands,
@@ -438,6 +446,7 @@ fn wreck(
     let body = children.get(e).ok().and_then(|c| c.first().copied());
     if let Some((_, paint, at, _)) = body.and_then(|b| parts.get(b).ok()) {
         debris::burst(commands, assets, Some(paint.0.clone()), at.translation(), fling, 14, 10.0, rng);
+        sound::play(commands, Sfx::Wreck, Some(at.translation()), 0.9);
     }
     debris::shatter(commands, parts, children, e, fling, 9.0, 0.4, rng);
     commands.entity(e).despawn();
@@ -592,6 +601,7 @@ fn mirror_cars(
                 if lost != 0 {
                     for (part, bit, _) in detachable.iter().filter(|(_, b, p)| p.parent() == e && lost & 1 << b.0 != 0) {
                         let fling = car.velocity() + Vec3::Y * 5.0;
+                        crunch(&mut commands, &parts, part);
                         debris::break_off(&mut commands, &parts, part, fling, 5.0, 0.35, &mut rng);
                         commands.entity(part).despawn();
                         let _ = bit;
@@ -704,6 +714,7 @@ fn damage_cars(
             if !loose.is_empty() {
                 let (part, bit) = loose[rng.random_range(0..loose.len())];
                 let fling = car_vel + hitter_vel * 0.5 + Vec3::Y * 5.0;
+                crunch(&mut commands, &parts, part);
                 debris::break_off(&mut commands, &parts, part, fling, 5.0, 0.35, &mut rng);
                 commands.entity(part).despawn();
                 car.parts &= !(1 << bit);
