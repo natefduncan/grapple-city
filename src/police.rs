@@ -267,14 +267,14 @@ fn rig_heli(
         };
         match name.as_str() {
             "MainRotor" => {
-                commands.entity(e).insert(Rotor(22.0));
+                commands.entity(e).try_insert(Rotor(22.0));
             }
             "TailRotor" => {
-                commands.entity(e).insert(Rotor(30.0));
+                commands.entity(e).try_insert(Rotor(30.0));
             }
             "SirenRed" | "SirenBlue" => {
                 let red = name.as_str() == "SirenRed";
-                commands.entity(e).insert(Siren(red));
+                commands.entity(e).try_insert(Siren(red));
                 for m in children.iter_descendants(e) {
                     if let Ok(mut mat) = meshes.get_mut(m) {
                         mat.0 = if red { assets.red.clone() } else { assets.blue.clone() };
@@ -320,7 +320,7 @@ fn attach_anims(
         let Some(owner) = parents.iter_ancestors(e).find(|a| owners.contains(*a)) else {
             continue;
         };
-        commands.entity(e).insert((
+        commands.entity(e).try_insert((
             AnimationGraphHandle(graph.clone()),
             AnimationTransitions::new(),
             CopAnim { owner, playing: None },

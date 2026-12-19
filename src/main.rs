@@ -129,6 +129,9 @@ fn random_spawn() -> Vec3 {
 
 fn main() {
     App::new()
+        // A command on something already gone (it happens: things blow up mid-frame) is
+        // logged, not a crash.
+        .set_error_handler(bevy::ecs::error::warn)
         .insert_resource(ClearColor(Color::srgb(0.62, 0.72, 0.82)))
         .insert_resource(GlobalAmbientLight {
             brightness: 400.0,
