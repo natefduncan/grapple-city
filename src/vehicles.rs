@@ -168,6 +168,7 @@ fn enter_exit(
     mut outbox: ResMut<Outbox>,
     mut respawns: ResMut<CarRespawns>,
     mut returning: ResMut<ParkedReturn>,
+    mut infamy: ResMut<crate::police::Infamy>,
     mut player: Single<(&mut Player, &mut Transform, &mut Injuries)>,
     mut body: Single<&mut Visibility, With<PlayerBody>>,
     cars: Query<(Entity, &Car, &Transform), Without<Player>>,
@@ -234,6 +235,7 @@ fn enter_exit(
                 Transform::from_translation(tf.translation.with_y(ground_height(tf.translation))).with_rotation(rot),
             ));
             info!("stole car {id}");
+            infamy.crime(crate::police::CRIME_STEAL);
             (e, RideInfo { kind: RIDE_CAR, model, paint, rot })
         }
         Pick::Parked(e, spot) => {
@@ -255,6 +257,7 @@ fn enter_exit(
                 idle: 0.0,
             });
             info!("stole the plane parked at spot {spot}");
+            infamy.crime(crate::police::CRIME_STEAL);
             (e, RideInfo { kind: RIDE_PLANE, model: 0, paint: spot, rot: tf.rotation })
         }
         Pick::Driven(e) => {

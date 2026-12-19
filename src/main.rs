@@ -63,6 +63,7 @@ mod particles;
 mod birds;
 mod planes;
 mod vehicles;
+mod police;
 mod tow;
 mod weapons;
 mod wire;
@@ -170,6 +171,9 @@ fn main() {
             birds::BirdsPlugin,
             planes::PlanesPlugin,
             vehicles::VehiclesPlugin,
+            police::PolicePlugin,
+        ))
+        .add_plugins((
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,
@@ -212,6 +216,7 @@ fn main() {
         .add_systems(Update, tow::debug_tow.after(grapple_input).before(tow::track))
         .add_systems(Update, planes::debug_planes.after(grapple_input).before(tow::track))
         .add_systems(Update, vehicles::debug_steal.before(grapple_input))
+        .add_systems(Update, police::debug_police)
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
         .add_systems(Update, debug_wall.before(simulate).after(grapple_input))

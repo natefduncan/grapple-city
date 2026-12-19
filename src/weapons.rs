@@ -68,10 +68,15 @@ impl Plugin for WeaponsPlugin {
 
 /// The local player's launcher.
 #[derive(Resource, Default)]
-struct Launcher {
+pub(crate) struct Launcher {
     reload: f32,
     next_rocket: u32,
 }
+
+/// A rocket fired by the police (see police.rs): it goes off when it passes close to
+/// you, as well as when it hits something.
+#[derive(Component)]
+pub struct Hunter;
 
 /// Explosions to apply this frame.
 #[derive(Resource, Default)]
@@ -89,7 +94,7 @@ pub struct BlastStats {
 pub struct Shake(pub f32);
 
 #[derive(Component)]
-struct Rocket {
+pub(crate) struct Rocket {
     vel: Vec3,
     age: f32,
     /// Who fired it: None for us, otherwise a remote player's id.
@@ -139,7 +144,7 @@ fn setup_weapons(
     });
 }
 
-fn spawn_rocket(commands: &mut Commands, fx: &FxAssets, from: Vec3, dir: Vec3, owner: Option<u64>, id: u32) {
+fn spawn_rocket(commands: &mut Commands, fx: &FxAssets, from: Vec3, dir: Vec3, owner: Option<u64>, id: u32) -> Entity {
     let rocket = commands
         .spawn((
             Rocket { vel: dir * ROCKET_SPEED, age: 0.0, owner, id, smoke: 0.0 },
@@ -161,6 +166,7 @@ fn spawn_rocket(commands: &mut Commands, fx: &FxAssets, from: Vec3, dir: Vec3, o
         })
         .id();
     sound::attach_loop(commands, rocket, Sfx::RocketHiss, 0.3);
+    rocket
 }
 
 fn spawn_fx(commands: &mut Commands, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, at: Vec3, fx: Fx) {
@@ -168,6 +174,17 @@ fn spawn_fx(commands: &mut Commands, mesh: &Handle<Mesh>, mat: &Handle<StandardM
 }
 
 /// Fires a rocket from `from` along `dir` and tells the other players.
+/// Someone else in our game (the police) fires a rocket: everyone sees it, like ours.
+/// Returns the rocket.
+pub(crate) fn fire_npc(commands: &mut Commands, fx: &FxAssets, launcher: &mut Launcher, outbox: &mut Outbox, from: Vec3, dir: Vec3) -> Entity {
+    launcher.next_rocket += 1;
+    let e = spawn_rocket(commands, fx, from, dir, None, launcher.next_rocket);
+    commands.entity(e).insert(Hunter);
+    sound::play(commands, Sfx::RocketLaunch, Some(from), 0.6);
+    outbox.0.push(NetEvent::Fire { rocket: launcher.next_rocket, from, dir });
+    e
+}
+
 fn launch(commands: &mut Commands, fx: &FxAssets, launcher: &mut Launcher, outbox: &mut Outbox, from: Vec3, dir: Vec3) {
     launcher.next_rocket += 1;
     launcher.reload = RELOAD;
@@ -201,6 +218,7 @@ fn fire(
     mut shake: ResMut<Shake>,
     camera: Single<&Transform, With<Camera3d>>,
     player: Single<(&Transform, &Injuries), With<Player>>,
+    mut infamy: ResMut<crate::police::Infamy>,
 ) {
     launcher.reload = (launcher.reload - time.delta_secs()).max(0.0);
     let (ptf, inj) = *player;
@@ -216,6 +234,7 @@ fn fire(
     juice.kick += 0.05;
     shake.0 = shake.0.max(0.25);
     launch(&mut commands, &fx, &mut launcher, &mut outbox, from, dir);
+    infamy.crime(crate::police::CRIME_ROCKET);
 }
 
 /// Rockets fired, and explosions decided, by other players.
@@ -254,7 +273,7 @@ fn segment_closest(from: Vec3, dir: Vec3, len: f32, p: Vec3) -> (f32, f32) {
     (t, (from + dir * t).distance(p))
 }
 
-fn fly_rockets(
+pub(crate) fn fly_rockets(
     mut commands: Commands,
     time: Res<Time>,
     city: Res<City>,
@@ -262,14 +281,15 @@ fn fly_rockets(
     fx: Res<FxAssets>,
     mut blasts: ResMut<Blasts>,
     mut outbox: ResMut<Outbox>,
-    mut rockets: Query<(Entity, &mut Rocket, &mut Transform)>,
+    mut rockets: Query<(Entity, &mut Rocket, &mut Transform, Has<Hunter>)>,
     peds: Query<&Transform, (With<Pedestrian>, Without<Rocket>)>,
     remotes: Query<&Transform, (With<RemotePlayer>, Without<Rocket>, Without<Pedestrian>)>,
     riding: Res<crate::vehicles::Riding>,
+    player: Single<&Transform, (With<Player>, Without<Rocket>, Without<Pedestrian>, Without<RemotePlayer>)>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let mut rng = rand::rng();
-    for (e, mut r, mut tf) in &mut rockets {
+    for (e, mut r, mut tf, hunter) in &mut rockets {
         r.age += dt;
         let from = tf.translation;
         let step = r.vel * dt;
@@ -298,6 +318,12 @@ fn fly_rockets(
         for p in &peds {
             let (t, d) = segment_closest(from, dir, len, p.translation);
             if d < 0.6 {
+                consider(t);
+            }
+        }
+        if hunter {
+            let (t, d) = segment_closest(from, dir, len, player.translation);
+            if d < PLAYER_RADIUS + 0.8 {
                 consider(t);
             }
         }

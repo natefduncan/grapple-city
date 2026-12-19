@@ -146,12 +146,10 @@ pub struct Mirror {
 /// Tags of the extra world records (see `Extras`).
 pub const TAG_BIRD: u8 = 4;
 pub const TAG_PLANE: u8 = 5;
-pub const TAG_COP: u8 = 6;
 
 /// What a `Gone` is about.
 pub const GONE_BIRD: u8 = 1;
 pub const GONE_PLANE: u8 = 2;
-pub const GONE_COP: u8 = 3;
 /// Someone stole a car (id) or a parked plane (spot) (see vehicles.rs).
 pub const GONE_CAR: u8 = 4;
 pub const GONE_PARKED: u8 = 5;
