@@ -4,11 +4,16 @@
 //! intersection) a curved turn into the next street, chosen at random. Cars keep to
 //! the right-hand lane and brake for whatever is ahead of them: other cars,
 //! pedestrians in the road, or the player.
+//!
+//! Cars can be wrecked: ramming one hard knocks parts off (wheels, the cabin), and
+//! enough damage breaks the whole car apart. A replacement drives in somewhere else
+//! after a while.
 
 use bevy::prelude::*;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
+    debris::{self, DebrisAssets, Mayhem, MeshParts},
     pedestrians::{PedState, Pedestrian},
     streets::{intersection, node_in_grid},
     Player, BLOCKS,
@@ -24,14 +29,24 @@ const BRAKE: f32 = 20.0;
 const LOOK_AHEAD: f32 = 18.0;
 const SAFE_GAP: f32 = 3.0;
 pub const CAR_HALF: Vec3 = Vec3::new(1.0, 0.8, 2.2);
+const CAR_HEALTH: f32 = 100.0;
+/// Hitting a car slower than this does no damage.
+const DENT_SPEED: f32 = 18.0;
+const DAMAGE_PER_MS: f32 = 5.0;
+/// A hit doing at least this much damage knocks a part off.
+const PART_DAMAGE: f32 = 8.0;
+const RESPAWN_DELAY: f32 = 6.0;
 
 pub struct TrafficPlugin;
 
 impl Plugin for TrafficPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CarColliders>()
+            .init_resource::<CarHits>()
+            .init_resource::<CarRespawns>()
             .add_systems(Startup, spawn_cars)
-            .add_systems(Update, drive_cars.before(crate::simulate));
+            .add_systems(Update, (respawn_cars, drive_cars).chain().before(crate::simulate))
+            .add_systems(Update, damage_cars.after(crate::simulate));
     }
 }
 
@@ -50,6 +65,29 @@ pub struct Car {
     dir: u8,
     stuck: f32,
     ghost: f32,
+    health: f32,
+}
+
+/// A piece that can be knocked off a car (wheels and cabin; the body goes last).
+#[derive(Component)]
+struct CarPart;
+
+/// Hits on cars this frame: (car, impact speed, the hitter's velocity).
+#[derive(Resource, Default)]
+pub struct CarHits(pub Vec<(Entity, f32, Vec3)>);
+
+/// Countdowns to replacing wrecked cars.
+#[derive(Resource, Default)]
+struct CarRespawns(Vec<f32>);
+
+#[derive(Resource)]
+struct CarAssets {
+    body: Handle<Mesh>,
+    cabin: Handle<Mesh>,
+    wheel: Handle<Mesh>,
+    paints: Vec<Handle<StandardMaterial>>,
+    glass: Handle<StandardMaterial>,
+    rubber: Handle<StandardMaterial>,
 }
 
 /// Oriented boxes for every car, rebuilt each frame, used for collisions.
@@ -62,6 +100,7 @@ pub struct CarBox {
     pub rot: Quat,
     pub half: Vec3,
     pub vel: Vec3,
+    pub entity: Entity,
 }
 
 impl CarBox {
@@ -192,9 +231,6 @@ fn spawn_cars(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut rng = StdRng::seed_from_u64(42);
-    let body_mesh = meshes.add(Cuboid::new(CAR_HALF.x * 2.0, 0.8, CAR_HALF.z * 2.0));
-    let cabin_mesh = meshes.add(Cuboid::new(1.8, 0.65, 2.2));
-    let wheel_mesh = meshes.add(Cylinder::new(0.36, 0.3));
     let paints: Vec<_> = [
         Color::srgb(0.95, 0.78, 0.10), // taxi yellow, listed twice so it's common
         Color::srgb(0.95, 0.78, 0.10),
@@ -214,12 +250,18 @@ fn spawn_cars(
         })
     })
     .collect();
-    let glass = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.15, 0.2, 0.25),
-        perceptual_roughness: 0.1,
-        ..default()
-    });
-    let rubber = materials.add(Color::srgb(0.05, 0.05, 0.05));
+    let assets = CarAssets {
+        body: meshes.add(Cuboid::new(CAR_HALF.x * 2.0, 0.8, CAR_HALF.z * 2.0)),
+        cabin: meshes.add(Cuboid::new(1.8, 0.65, 2.2)),
+        wheel: meshes.add(Cylinder::new(0.36, 0.3)),
+        paints,
+        glass: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.15, 0.2, 0.25),
+            perceptual_roughness: 0.1,
+            ..default()
+        }),
+        rubber: materials.add(Color::srgb(0.05, 0.05, 0.05)),
+    };
 
     let centre = IVec2::splat(BLOCKS / 2);
     for _ in 0..CAR_COUNT {
@@ -234,63 +276,164 @@ fn spawn_cars(
                 break n;
             }
         };
-        let dir = loop {
-            let d = rng.random_range(0..4u8);
-            if node_in_grid(node + dir_step(d)) {
-                break d;
+        spawn_car(&mut commands, &assets, &mut rng, node);
+    }
+    commands.insert_resource(assets);
+}
+
+/// Spawns a car somewhere along a random street leaving intersection `node`.
+fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, node: IVec2) {
+    let dir = loop {
+        let d = rng.random_range(0..4u8);
+        if node_in_grid(node + dir_step(d)) {
+            break d;
+        }
+    };
+    let next = node + dir_step(dir);
+    let mut car = Car {
+        path: vec![lane_point(node, dir, true), lane_point(next, dir, false)],
+        seg: 0,
+        s: 0.0,
+        turn: (0, 0),
+        speed: 0.0,
+        cruise: rng.random_range(11.0..17.0),
+        node: next,
+        dir,
+        stuck: 0.0,
+        ghost: 0.0,
+        health: CAR_HEALTH,
+    };
+    car.s = rng.random_range(0.0..car.seg_len());
+    car.speed = car.cruise;
+
+    let pos = car.position();
+    let paint = assets.paints[rng.random_range(0..assets.paints.len())].clone();
+    commands
+        .spawn((
+            Transform::from_translation(pos).looking_to(car.heading(), Vec3::Y),
+            Visibility::default(),
+            car,
+        ))
+        .with_children(|c| {
+            c.spawn((
+                Mesh3d(assets.body.clone()),
+                MeshMaterial3d(paint),
+                Transform::from_xyz(0.0, 0.75, 0.0),
+            ));
+            // The front of a car is -Z (Transform::looking_to), so the cabin sits a bit back.
+            c.spawn((
+                CarPart,
+                Mesh3d(assets.cabin.clone()),
+                MeshMaterial3d(assets.glass.clone()),
+                Transform::from_xyz(0.0, 1.45, 0.3),
+            ));
+            for (x, z) in [(-1.0, -1.4), (1.0, -1.4), (-1.0, 1.4), (1.0, 1.4)] {
+                c.spawn((
+                    CarPart,
+                    Mesh3d(assets.wheel.clone()),
+                    MeshMaterial3d(assets.rubber.clone()),
+                    Transform::from_xyz(x, 0.36, z)
+                        .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                ));
+            }
+        });
+}
+
+/// Applies this frame's hits: dents knock parts off, and a car out of health breaks up.
+fn damage_cars(
+    mut commands: Commands,
+    mut hits: ResMut<CarHits>,
+    mut cars: Query<&mut Car>,
+    detachable: Query<(Entity, &ChildOf), With<CarPart>>,
+    parts: MeshParts,
+    children: Query<&Children>,
+    assets: Res<DebrisAssets>,
+    mut mayhem: ResMut<Mayhem>,
+    mut respawns: ResMut<CarRespawns>,
+) {
+    if hits.0.is_empty() {
+        return;
+    }
+    // Several physics substeps can hit the same car in one frame: keep the hardest.
+    let mut worst: Vec<(Entity, f32, Vec3)> = Vec::new();
+    for &(e, impact, vel) in &hits.0 {
+        match worst.iter_mut().find(|w| w.0 == e) {
+            Some(w) if impact > w.1 => *w = (e, impact, vel),
+            Some(_) => {}
+            None => worst.push((e, impact, vel)),
+        }
+    }
+    hits.0.clear();
+
+    let mut rng = rand::rng();
+    for (e, impact, hitter_vel) in worst {
+        if impact < DENT_SPEED {
+            continue;
+        }
+        let Ok(mut car) = cars.get_mut(e) else {
+            continue;
+        };
+        if car.health <= 0.0 {
+            continue; // already wrecked this frame
+        }
+        let damage = (impact - DENT_SPEED) * DAMAGE_PER_MS;
+        car.health -= damage;
+        let car_vel = car.heading() * car.speed;
+        car.speed *= 0.3; // jolted
+
+        if car.health <= 0.0 {
+            let fling = car_vel + hitter_vel * 0.4 + Vec3::Y * 7.0;
+            // Shards of paint from the body (always the car's first child).
+            let body = children.get(e).ok().and_then(|c| c.first().copied());
+            if let Some((_, paint, at, _)) = body.and_then(|b| parts.get(b).ok()) {
+                debris::burst(&mut commands, &assets, Some(paint.0.clone()), at.translation(), fling, 14, 10.0, &mut rng);
+            }
+            debris::shatter(&mut commands, &parts, &children, e, fling, 9.0, 0.4, &mut rng);
+            commands.entity(e).despawn();
+            mayhem.wrecked += 1;
+            respawns.0.push(RESPAWN_DELAY);
+        } else if damage >= PART_DAMAGE {
+            let loose: Vec<Entity> = detachable.iter().filter(|(_, p)| p.parent() == e).map(|(c, _)| c).collect();
+            if !loose.is_empty() {
+                let part = loose[rng.random_range(0..loose.len())];
+                let fling = car_vel + hitter_vel * 0.5 + Vec3::Y * 5.0;
+                debris::break_off(&mut commands, &parts, part, fling, 5.0, 0.35, &mut rng);
+                commands.entity(part).despawn();
+            }
+        }
+    }
+}
+
+/// Brings in replacements for wrecked cars, away from the player.
+fn respawn_cars(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut respawns: ResMut<CarRespawns>,
+    assets: Res<CarAssets>,
+    player: Single<&Transform, With<Player>>,
+) {
+    let dt = time.delta_secs();
+    let mut rng = rand::rng();
+    let here = crate::streets::block_at(player.translation);
+    respawns.0.retain_mut(|t| {
+        *t -= dt;
+        if *t > 0.0 {
+            return true;
+        }
+        let node = loop {
+            let n = IVec2::new(rng.random_range(0..=BLOCKS), rng.random_range(0..=BLOCKS));
+            if (n - here).abs().max_element() >= 4 {
+                break n;
             }
         };
-        let next = node + dir_step(dir);
-        let mut car = Car {
-            path: vec![lane_point(node, dir, true), lane_point(next, dir, false)],
-            seg: 0,
-            s: 0.0,
-            turn: (0, 0),
-            speed: 0.0,
-            cruise: rng.random_range(11.0..17.0),
-            node: next,
-            dir,
-            stuck: 0.0,
-            ghost: 0.0,
-        };
-        car.s = rng.random_range(0.0..car.seg_len());
-        car.speed = car.cruise;
-
-        let pos = car.position();
-        let paint = paints[rng.random_range(0..paints.len())].clone();
-        commands
-            .spawn((
-                Transform::from_translation(pos).looking_to(car.heading(), Vec3::Y),
-                Visibility::default(),
-                car,
-            ))
-            .with_children(|c| {
-                c.spawn((
-                    Mesh3d(body_mesh.clone()),
-                    MeshMaterial3d(paint.clone()),
-                    Transform::from_xyz(0.0, 0.75, 0.0),
-                ));
-                // The front of a car is -Z (Transform::looking_to), so the cabin sits a bit back.
-                c.spawn((
-                    Mesh3d(cabin_mesh.clone()),
-                    MeshMaterial3d(glass.clone()),
-                    Transform::from_xyz(0.0, 1.45, 0.3),
-                ));
-                for (x, z) in [(-1.0, -1.4), (1.0, -1.4), (-1.0, 1.4), (1.0, 1.4)] {
-                    c.spawn((
-                        Mesh3d(wheel_mesh.clone()),
-                        MeshMaterial3d(rubber.clone()),
-                        Transform::from_xyz(x, 0.36, z)
-                            .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
-                    ));
-                }
-            });
-    }
+        spawn_car(&mut commands, &assets, &mut rng, node);
+        false
+    });
 }
 
 fn drive_cars(
     time: Res<Time>,
-    mut cars: Query<(&mut Car, &mut Transform)>,
+    mut cars: Query<(Entity, &mut Car, &mut Transform)>,
     peds: Query<(&Transform, &Pedestrian), Without<Car>>,
     player: Single<&Transform, (With<Player>, Without<Car>, Without<Pedestrian>)>,
     mut colliders: ResMut<CarColliders>,
@@ -301,7 +444,7 @@ fn drive_cars(
     // Snapshot of everything a car might need to brake for: (position, half length, is_car).
     let mut obstacles: Vec<(Vec3, f32, bool)> = cars
         .iter()
-        .map(|(c, _)| (c.position(), CAR_HALF.z, true))
+        .map(|(_, c, _)| (c.position(), CAR_HALF.z, true))
         .collect();
     for (tf, ped) in &peds {
         if !matches!(ped.state, PedState::Knocked { .. }) || tf.translation.y < 2.0 {
@@ -313,7 +456,7 @@ fn drive_cars(
     }
 
     colliders.0.clear();
-    for (mut car, mut tf) in &mut cars {
+    for (entity, mut car, mut tf) in &mut cars {
         let pos = car.position();
         let fwd = car.heading();
 
@@ -392,6 +535,7 @@ fn drive_cars(
             rot: tf.rotation,
             half: CAR_HALF,
             vel: heading * car.speed,
+            entity,
         });
     }
 }

@@ -4,11 +4,17 @@
 //! now and then crosses the street to the next block. Running into one (or a car, or
 //! another flying pedestrian, hitting one) knocks them down: they tumble, lie there
 //! for a few seconds, then get up and carry on.
+//!
+//! People are fragile, though: a very hard hit (or slamming into a wall or the street),
+//! or being knocked down too many times, and they come apart. Someone new turns up
+//! elsewhere in the city to take their place.
 
 use bevy::prelude::*;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
+    debris::{self, DebrisAssets, Mayhem, MeshParts},
+    injury::{Impacts, Surface},
     streets::{
         block_at, block_in_grid, corner_from_signs, corner_signs, ground_height,
         push_sphere_out_of_aabb, sidewalk_corner, SIDEWALK_HEIGHT,
@@ -29,6 +35,12 @@ const KNOCK_SPEED: f32 = 5.0;
 const LIE_TIME: f32 = 3.5;
 const GET_UP_TIME: f32 = 0.9;
 const CROSS_CHANCE: f32 = 0.15; // per street, at each corner
+/// A hit this hard breaks someone apart outright.
+const SHATTER_SPEED: f32 = 30.0;
+/// Hitting a wall or the street this hard while flying counts as another hit.
+const SLAM_SPEED: f32 = 18.0;
+/// This many hits and they come apart.
+const MAX_HITS: u8 = 3;
 
 pub struct PedestriansPlugin;
 
@@ -38,7 +50,7 @@ impl Plugin for PedestriansPlugin {
             .add_systems(Startup, spawn_pedestrians)
             .add_systems(
                 Update,
-                (walk, collide, tumble, animate_legs)
+                (walk, collide, tumble, shatter_pedestrians, animate_legs)
                     .chain()
                     .after(crate::simulate),
             );
@@ -61,6 +73,19 @@ pub struct Pedestrian {
     speed: f32,
     /// Walk-cycle phase for the legs.
     phase: f32,
+    hits: u8,
+    /// Set when they're about to come apart: the velocity to send the pieces off with.
+    doomed: Option<Vec3>,
+}
+
+#[derive(Resource)]
+struct PedAssets {
+    body: Handle<Mesh>,
+    head: Handle<Mesh>,
+    leg: Handle<Mesh>,
+    shirts: Vec<Handle<StandardMaterial>>,
+    pants: Vec<Handle<StandardMaterial>>,
+    skins: Vec<Handle<StandardMaterial>>,
 }
 
 pub enum PedState {
@@ -123,9 +148,17 @@ impl Pedestrian {
             .unwrap();
     }
 
-    /// Sends this pedestrian flying with velocity `vel`. Returns true if they were
-    /// standing (i.e. this is a new knockdown).
-    fn knock(&mut self, vel: Vec3) -> bool {
+    /// Counts a hit of the given speed, and dooms them if it was one too many.
+    fn hurt(&mut self, impact: f32) {
+        self.hits = self.hits.saturating_add(1);
+        if self.doomed.is_none() && (impact >= SHATTER_SPEED || self.hits >= MAX_HITS) {
+            self.doomed = Some(self.vel);
+        }
+    }
+
+    /// Sends this pedestrian flying with velocity `vel` after a hit of speed `impact`.
+    /// Returns true if they were standing (i.e. this is a new knockdown).
+    fn knock(&mut self, vel: Vec3, impact: f32) -> bool {
         let was_up = !matches!(self.state, PedState::Knocked { .. });
         let flat = Vec3::new(vel.x, 0.0, vel.z).normalize_or(Vec3::X);
         self.vel = vel;
@@ -135,6 +168,7 @@ impl Pedestrian {
             spin_axis: flat.cross(Vec3::NEG_Y).normalize_or(Vec3::Z),
             landed: false,
         };
+        self.hurt(impact);
         was_up
     }
 }
@@ -145,34 +179,35 @@ fn spawn_pedestrians(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut rng = StdRng::seed_from_u64(7);
-    let body_mesh = meshes.add(Capsule3d::new(0.22, 0.5));
-    let head_mesh = meshes.add(Sphere::new(0.17));
-    let leg_mesh = meshes.add(Capsule3d::new(0.09, 0.45));
-
     let mut mats = |colors: &[Color]| -> Vec<Handle<StandardMaterial>> {
         colors.iter().map(|&c| materials.add(c)).collect()
     };
-    let shirts = mats(&[
-        Color::srgb(0.20, 0.45, 0.80),
-        Color::srgb(0.85, 0.85, 0.82),
-        Color::srgb(0.15, 0.15, 0.18),
-        Color::srgb(0.55, 0.20, 0.45),
-        Color::srgb(0.20, 0.60, 0.40),
-        Color::srgb(0.90, 0.55, 0.15),
-        Color::srgb(0.70, 0.15, 0.15),
-        Color::srgb(0.45, 0.40, 0.35),
-    ]);
-    let pants = mats(&[
-        Color::srgb(0.12, 0.15, 0.30),
-        Color::srgb(0.10, 0.10, 0.10),
-        Color::srgb(0.45, 0.40, 0.32),
-    ]);
-    let skins = mats(&[
-        Color::srgb(0.96, 0.80, 0.66),
-        Color::srgb(0.78, 0.57, 0.40),
-        Color::srgb(0.45, 0.30, 0.20),
-        Color::srgb(0.30, 0.20, 0.14),
-    ]);
+    let assets = PedAssets {
+        body: meshes.add(Capsule3d::new(0.22, 0.5)),
+        head: meshes.add(Sphere::new(0.17)),
+        leg: meshes.add(Capsule3d::new(0.09, 0.45)),
+        shirts: mats(&[
+            Color::srgb(0.20, 0.45, 0.80),
+            Color::srgb(0.85, 0.85, 0.82),
+            Color::srgb(0.15, 0.15, 0.18),
+            Color::srgb(0.55, 0.20, 0.45),
+            Color::srgb(0.20, 0.60, 0.40),
+            Color::srgb(0.90, 0.55, 0.15),
+            Color::srgb(0.70, 0.15, 0.15),
+            Color::srgb(0.45, 0.40, 0.35),
+        ]),
+        pants: mats(&[
+            Color::srgb(0.12, 0.15, 0.30),
+            Color::srgb(0.10, 0.10, 0.10),
+            Color::srgb(0.45, 0.40, 0.32),
+        ]),
+        skins: mats(&[
+            Color::srgb(0.96, 0.80, 0.66),
+            Color::srgb(0.78, 0.57, 0.40),
+            Color::srgb(0.45, 0.30, 0.20),
+            Color::srgb(0.30, 0.20, 0.14),
+        ]),
+    };
 
     let centre = IVec2::splat(BLOCKS / 2);
     for _ in 0..PED_COUNT {
@@ -187,65 +222,105 @@ fn spawn_pedestrians(
                 break b;
             }
         };
-        let ped = Pedestrian {
-            state: PedState::Walking,
-            vel: Vec3::ZERO,
-            block,
-            corner: rng.random_range(0..4),
-            counter_clockwise: rng.random(),
-            offset: rng.random_range(-0.6..0.6),
-            speed: rng.random_range(1.1..1.8),
-            phase: rng.random_range(0.0..std::f32::consts::TAU),
-        };
-        // Start somewhere along the edge leading to that corner.
-        let from = {
-            let prev = if ped.counter_clockwise {
-                (ped.corner + 3) % 4
-            } else {
-                (ped.corner + 1) % 4
-            };
-            let mut p = sidewalk_corner(block, prev, ped.offset);
-            p.y += STAND_HEIGHT - SIDEWALK_HEIGHT;
-            p
-        };
-        let pos = from.lerp(ped.target(), rng.random_range(0.0..1.0));
-        let shirt = shirts[rng.random_range(0..shirts.len())].clone();
-        let pant = pants[rng.random_range(0..pants.len())].clone();
-        let skin = skins[rng.random_range(0..skins.len())].clone();
+        spawn_pedestrian(&mut commands, &assets, &mut rng, block);
+    }
+    commands.insert_resource(assets);
+}
 
-        commands
-            .spawn((
-                Transform::from_translation(pos),
-                Visibility::default(),
-                ped,
-            ))
-            .with_children(|c| {
+/// Spawns someone walking somewhere on the sidewalk around `block`.
+fn spawn_pedestrian(commands: &mut Commands, assets: &PedAssets, rng: &mut impl Rng, block: IVec2) {
+    let ped = Pedestrian {
+        state: PedState::Walking,
+        vel: Vec3::ZERO,
+        block,
+        corner: rng.random_range(0..4),
+        counter_clockwise: rng.random(),
+        offset: rng.random_range(-0.6..0.6),
+        speed: rng.random_range(1.1..1.8),
+        phase: rng.random_range(0.0..std::f32::consts::TAU),
+        hits: 0,
+        doomed: None,
+    };
+    // Start somewhere along the edge leading to that corner.
+    let from = {
+        let prev = if ped.counter_clockwise {
+            (ped.corner + 3) % 4
+        } else {
+            (ped.corner + 1) % 4
+        };
+        let mut p = sidewalk_corner(block, prev, ped.offset);
+        p.y += STAND_HEIGHT - SIDEWALK_HEIGHT;
+        p
+    };
+    let pos = from.lerp(ped.target(), rng.random_range(0.0..1.0));
+    let shirt = assets.shirts[rng.random_range(0..assets.shirts.len())].clone();
+    let pant = assets.pants[rng.random_range(0..assets.pants.len())].clone();
+    let skin = assets.skins[rng.random_range(0..assets.skins.len())].clone();
+
+    commands
+        .spawn((
+            Transform::from_translation(pos),
+            Visibility::default(),
+            ped,
+        ))
+        .with_children(|c| {
+            c.spawn((
+                Mesh3d(assets.body.clone()),
+                MeshMaterial3d(shirt),
+                Transform::from_xyz(0.0, 0.12, 0.0),
+            ));
+            c.spawn((
+                Mesh3d(assets.head.clone()),
+                MeshMaterial3d(skin),
+                Transform::from_xyz(0.0, 0.78, 0.0),
+            ));
+            for side in [-1.0, 1.0] {
+                // Hip pivot, so the leg swings from the top.
                 c.spawn((
-                    Mesh3d(body_mesh.clone()),
-                    MeshMaterial3d(shirt),
-                    Transform::from_xyz(0.0, 0.12, 0.0),
-                ));
-                c.spawn((
-                    Mesh3d(head_mesh.clone()),
-                    MeshMaterial3d(skin),
-                    Transform::from_xyz(0.0, 0.78, 0.0),
-                ));
-                for side in [-1.0, 1.0] {
-                    // Hip pivot, so the leg swings from the top.
-                    c.spawn((
-                        PedLeg(side),
-                        Transform::from_xyz(0.11 * side, -0.3, 0.0),
-                        Visibility::default(),
-                    ))
-                    .with_children(|leg| {
-                        leg.spawn((
-                            Mesh3d(leg_mesh.clone()),
-                            MeshMaterial3d(pant.clone()),
-                            Transform::from_xyz(0.0, -0.33, 0.0),
-                        ));
-                    });
-                }
-            });
+                    PedLeg(side),
+                    Transform::from_xyz(0.11 * side, -0.3, 0.0),
+                    Visibility::default(),
+                ))
+                .with_children(|leg| {
+                    leg.spawn((
+                        Mesh3d(assets.leg.clone()),
+                        MeshMaterial3d(pant.clone()),
+                        Transform::from_xyz(0.0, -0.33, 0.0),
+                    ));
+                });
+            }
+        });
+}
+
+/// Breaks doomed pedestrians into pieces, and brings in someone new elsewhere.
+fn shatter_pedestrians(
+    mut commands: Commands,
+    peds: Query<(Entity, &Pedestrian, &Transform)>,
+    player: Single<&Transform, (With<Player>, Without<Pedestrian>)>,
+    assets: Res<PedAssets>,
+    debris_assets: Res<DebrisAssets>,
+    parts: MeshParts,
+    children: Query<&Children>,
+    mut mayhem: ResMut<Mayhem>,
+) {
+    let mut rng = rand::rng();
+    let here = block_at(player.translation);
+    for (e, ped, tf) in &peds {
+        let Some(vel) = ped.doomed else {
+            continue;
+        };
+        debris::shatter(&mut commands, &parts, &children, e, vel, 7.0, 0.18, &mut rng);
+        debris::burst(&mut commands, &debris_assets, None, tf.translation, vel * 0.8, 14, 7.0, &mut rng);
+        commands.entity(e).despawn();
+        mayhem.splattered += 1;
+
+        let block = loop {
+            let b = IVec2::new(rng.random_range(0..BLOCKS), rng.random_range(0..BLOCKS));
+            if (b - here).abs().max_element() >= 3 {
+                break b;
+            }
+        };
+        spawn_pedestrian(&mut commands, &assets, &mut rng, block);
     }
 }
 
@@ -295,8 +370,9 @@ fn runner_hits(ped: &mut Pedestrian, tf: &mut Transform, before: Vec3, now: Vec3
     }
     let speed = vel.length();
     if speed > KNOCK_SPEED && (vel - ped.vel).dot(d) > 0.0 {
+        let impact = (vel - ped.vel).length();
         let launch = vel * 1.1 + Vec3::Y * (3.0 + 0.12 * speed).min(12.0);
-        return Some(ped.knock(launch));
+        return Some(ped.knock(launch, impact));
     }
     if matches!(ped.state, PedState::Walking) {
         // Walking pace: just shove them aside.
@@ -307,8 +383,9 @@ fn runner_hits(ped: &mut Pedestrian, tf: &mut Transform, before: Vec3, now: Vec3
 }
 
 /// Knockdowns: players (local and remote), cars, and flying pedestrians hitting standing ones.
-fn collide(
+pub(crate) fn collide(
     time: Res<Time>,
+    mut impacts: ResMut<Impacts>,
     mut peds: Query<(&mut Pedestrian, &mut Transform)>,
     mut player: Single<(&mut Player, &Transform), Without<Pedestrian>>,
     remotes: Query<(&RemotePlayer, &Transform), (Without<Pedestrian>, Without<Player>)>,
@@ -330,7 +407,9 @@ fn collide(
     let mut flying: Vec<(Vec3, Vec3)> = Vec::new();
     for (mut ped, mut tf) in &mut peds {
         // Players
+        let rel = (p.vel - ped.vel).length();
         if let Some(new) = runner_hits(&mut ped, &mut tf, before, now, p.vel) {
+            impacts.record(rel, Surface::Person);
             count.0 += new as u32;
             p.vel *= 0.93;
         }
@@ -350,7 +429,7 @@ fn collide(
                 let was_up = matches!(ped.state, PedState::Walking | PedState::GettingUp { .. });
                 if was_up || ped.vel.dot(car.vel.normalize()) < car.vel.length() {
                     let launch = car.vel * 1.2 + Vec3::Y * 5.0;
-                    if ped.knock(launch) {
+                    if ped.knock(launch, car.vel.length()) {
                         count.0 += 1;
                     }
                 }
@@ -374,7 +453,7 @@ fn collide(
         }
         for &(fp, fv) in &flying {
             if fp.distance(tf.translation) < PED_RADIUS * 2.2 {
-                if ped.knock(fv * 0.7 + Vec3::Y * 2.0) {
+                if ped.knock(fv * 0.7 + Vec3::Y * 2.0, fv.length() * 0.7) {
                     count.0 += 1;
                 }
                 break;
@@ -388,6 +467,8 @@ fn tumble(time: Res<Time>, city: Res<City>, mut peds: Query<(&mut Pedestrian, &m
     let dt = time.delta_secs().min(0.05);
     for (mut ped, mut tf) in &mut peds {
         let ped = &mut *ped;
+        // Hardest slam into a wall or the street this frame (counted as a hit).
+        let mut slam: f32 = 0.0;
         match &mut ped.state {
             PedState::Walking => {}
             PedState::Knocked {
@@ -404,6 +485,9 @@ fn tumble(time: Res<Time>, city: Res<City>, mut peds: Query<(&mut Pedestrian, &m
                         pos = p;
                         let into = ped.vel.dot(n);
                         if into < 0.0 {
+                            if -into > SLAM_SPEED {
+                                slam = slam.max(-into);
+                            }
                             ped.vel -= n * into * 1.4;
                         }
                     }
@@ -413,6 +497,9 @@ fn tumble(time: Res<Time>, city: Res<City>, mut peds: Query<(&mut Pedestrian, &m
                 let on_ground = pos.y <= floor;
                 if on_ground {
                     pos.y = floor;
+                    if -ped.vel.y > SLAM_SPEED {
+                        slam = slam.max(-ped.vel.y);
+                    }
                     ped.vel.y = if ped.vel.y < -5.0 { -ped.vel.y * 0.3 } else { 0.0 };
                     let friction = (1.0 - 6.0 * dt).max(0.0);
                     ped.vel.x *= friction;
@@ -461,6 +548,9 @@ fn tumble(time: Res<Time>, city: Res<City>, mut peds: Query<(&mut Pedestrian, &m
                     ped.state = PedState::Walking;
                 }
             }
+        }
+        if slam > 0.0 {
+            ped.hurt(slam);
         }
     }
 }

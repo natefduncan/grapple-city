@@ -74,6 +74,21 @@ cargo test
 | R            | Respawn                                                       |
 | F11          | Toggle fullscreen                                             |
 
+## Destruction
+
+- **You:** crash into a building, car or person too fast and a limb comes off; much too
+  fast and you die and come apart, then respawn after 4 seconds (or press R). Only speed
+  *into* the thing you hit counts, so grazing walls and wall running are safe. Landings
+  and people are more forgiving than side-on crashes. With one leg you run and jump less,
+  with none you crawl; with no arms you can't use the grappling hook.
+- **Pedestrians** break apart from one very hard hit, or after being knocked down
+  (or slammed into walls or the street) three times. Someone new appears elsewhere.
+- **Cars** lose wheels and their cabin when rammed, and break up completely with enough
+  damage. A replacement drives in elsewhere a few seconds later.
+
+Tuning constants are at the top of `src/injury.rs`, `src/pedestrians.rs` and
+`src/traffic.rs`.
+
 ## Multiplayer (LAN)
 
 Start the game on two or more computers on the same network and they find each other

@@ -5,7 +5,8 @@
 //! everyone it hears from as another runner. The city is built from a fixed seed, so all
 //! peers have the same buildings. Traffic and pedestrians are simulated by each game on
 //! its own and are not kept in step, though other players still bowl pedestrians over
-//! on your screen.
+//! on your screen. Lost limbs and deaths are shared too; wrecked cars and splattered
+//! pedestrians are not.
 //!
 //! Discovery is automatic on a LAN: each game binds the first free UDP port in
 //! PORT..PORT+PORT_SPAN (so several copies can run on one machine) and sends to the
@@ -24,7 +25,11 @@ use std::{
 
 use bevy::prelude::*;
 
-use crate::{AvatarParts, Grapple, Player, PlayerBody};
+use crate::{
+    debris::{self, DebrisAssets, MeshParts},
+    injury::{Injuries, Limb},
+    AvatarParts, Grapple, Player, PlayerBody,
+};
 
 const PORT: u16 = 47_777;
 const PORT_SPAN: u16 = 4;
@@ -39,7 +44,7 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 pub struct NetPlugin;
 
@@ -52,6 +57,7 @@ impl Plugin for NetPlugin {
             (
                 receive,
                 animate_remotes,
+                remote_injuries,
                 send.after(crate::update_visuals),
             )
                 .chain()
@@ -93,6 +99,9 @@ pub struct RemotePlayer {
     net_vel: Vec3,
     net_rot: Quat,
     hook: Option<Vec3>,
+    /// Injuries::to_bits as last received, and as currently shown on the avatar.
+    injury: u8,
+    shown_injury: u8,
     /// When the last packet arrived (seconds since startup).
     received: f32,
     snap: bool,
@@ -111,6 +120,7 @@ impl RemotePlayer {
         self.net_vel = s.vel;
         self.net_rot = s.rot;
         self.hook = s.hook;
+        self.injury = s.injury;
         self.received = now;
     }
 }
@@ -121,10 +131,13 @@ struct State {
     vel: Vec3,
     rot: Quat,
     hook: Option<Vec3>,
+    /// Injuries::to_bits.
+    injury: u8,
 }
 
 // ---------- wire format ----------
-// MAGIC, VERSION, id u64, seq u32, pos 3xf32, vel 3xf32, rot 4xf32, hook flag u8, hook 3xf32.
+// MAGIC, VERSION, id u64, seq u32, pos 3xf32, vel 3xf32, rot 4xf32, hook flag u8, hook 3xf32,
+// injury u8.
 // Little-endian throughout.
 
 fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
@@ -142,6 +155,7 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
     b.extend_from_slice(&hook.x.to_le_bytes());
     b.extend_from_slice(&hook.y.to_le_bytes());
     b.extend_from_slice(&hook.z.to_le_bytes());
+    b.push(s.injury);
     b
 }
 
@@ -157,6 +171,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
     let rot = Quat::from_array([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
     let has_hook = r.take::<1>()?[0] != 0;
     let hook = r.vec3()?;
+    let injury = r.take::<1>()?[0];
     let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite();
     if !finite || rot.length_squared() < 0.5 {
         return None;
@@ -166,6 +181,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         vel,
         rot: rot.normalize(),
         hook: has_hook.then_some(hook),
+        injury,
     };
     Some((id, seq, state))
 }
@@ -271,7 +287,7 @@ fn send(
     time: Res<Time>,
     mut net: ResMut<Net>,
     grapple: Res<Grapple>,
-    player: Single<(&Transform, &Player)>,
+    player: Single<(&Transform, &Player, &Injuries)>,
     body: Single<&Transform, (With<PlayerBody>, Without<Player>)>,
 ) {
     net.send_timer -= time.delta_secs();
@@ -281,7 +297,7 @@ fn send(
     net.send_timer = (net.send_timer + 1.0 / SEND_HZ).max(0.0);
     net.seq += 1;
 
-    let (tf, p) = *player;
+    let (tf, p, inj) = *player;
     let hook = match *grapple {
         Grapple::Idle => None,
         Grapple::Flying { pos, .. } => Some(pos),
@@ -295,6 +311,7 @@ fn send(
             vel: p.vel,
             rot: body.rotation,
             hook,
+            injury: inj.to_bits(),
         },
     );
     // Sends can fail (no network, broadcast refused, ...); the game carries on regardless.
@@ -395,6 +412,8 @@ fn spawn_remote(
         net_vel: s.vel,
         net_rot: s.rot,
         hook: s.hook,
+        injury: s.injury,
+        shown_injury: 0,
         received: now,
         snap: true,
         body,
@@ -454,6 +473,55 @@ fn debug_net(
     }
 }
 
+/// Show other players' lost limbs and deaths: break the pieces off when they happen,
+/// and put them back when the player respawns.
+fn remote_injuries(
+    mut commands: Commands,
+    mut remotes: Query<&mut RemotePlayer>,
+    limbs: Query<(Entity, &Limb, &ChildOf)>,
+    mut visibility: Query<&mut Visibility>,
+    parts: MeshParts,
+    children: Query<&Children>,
+    assets: Res<DebrisAssets>,
+) {
+    const DEAD: u8 = 1 << 4;
+    let mut rng = rand::rng();
+    for mut r in &mut remotes {
+        let (before, now) = (r.shown_injury, r.injury);
+        if before == now {
+            continue;
+        }
+        r.shown_injury = now;
+        let mut show = |e: Entity, on: bool| {
+            if let Ok(mut v) = visibility.get_mut(e) {
+                *v = if on { Visibility::Inherited } else { Visibility::Hidden };
+            }
+        };
+        let at = parts.get(r.body).map(|p| p.2.translation()).unwrap_or(r.net_pos);
+        if now & DEAD != 0 {
+            if before & DEAD == 0 {
+                debris::shatter(&mut commands, &parts, &children, r.body, r.net_vel * 0.6, 9.0, 0.25, &mut rng);
+                debris::burst(&mut commands, &assets, None, at, r.net_vel * 0.4, 24, 10.0, &mut rng);
+                show(r.body, false);
+            }
+            continue;
+        }
+        show(r.body, true);
+        for (e, limb, parent) in &limbs {
+            if parent.parent() != r.body {
+                continue;
+            }
+            let bit = 1 << limb.0;
+            let lost = now & bit != 0;
+            if lost && before & bit == 0 && before & DEAD == 0 {
+                debris::break_off(&mut commands, &parts, e, r.net_vel * 0.8 + Vec3::Y * 4.0, 7.0, 0.2, &mut rng);
+                debris::burst(&mut commands, &assets, None, at, r.net_vel * 0.5, 8, 6.0, &mut rng);
+            }
+            show(e, !lost);
+        }
+    }
+}
+
 /// Glide each remote player towards where they probably are now, and draw their rope.
 fn animate_remotes(
     time: Res<Time>,
@@ -508,6 +576,7 @@ mod tests {
             vel: Vec3::new(10.0, -4.0, 0.25),
             rot: Quat::from_rotation_y(1.2),
             hook: Some(Vec3::new(5.0, 60.0, 7.0)),
+            injury: 0b1_0101,
         };
         let bytes = encode(0xDEAD_BEEF, 42, &s);
         let (id, seq, d) = decode(&bytes).expect("decodes");
@@ -516,6 +585,7 @@ mod tests {
         assert_eq!(d.vel, s.vel);
         assert!(d.rot.angle_between(s.rot) < 1e-5);
         assert_eq!(d.hook, s.hook);
+        assert_eq!(d.injury, s.injury);
 
         let none = encode(1, 1, &State { hook: None, ..s });
         assert_eq!(decode(&none).unwrap().2.hook, None);
@@ -524,10 +594,10 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"hello").is_none());
-        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None });
+        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0 });
         bytes[4] = VERSION + 1;
         assert!(decode(&bytes).is_none());
-        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None })[..30];
+        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0 })[..30];
         assert!(decode(truncated).is_none());
     }
 }

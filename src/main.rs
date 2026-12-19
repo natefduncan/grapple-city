@@ -12,6 +12,10 @@
 //!   (wall run)   in the air, move fast along a wall while holding a direction
 //!   R            respawn
 //!
+//! Destruction: crash into buildings, cars or people too fast and you lose limbs, or die
+//! (see injury.rs). Hit people hard or often enough and they come apart; ram cars and
+//! they lose parts, then break up (see debris.rs).
+//!
 //! Multiplayer: other copies of the game on the same network show up automatically
 //! (see net.rs). GRAPPLE_PEERS=ip,... adds peers by address; GRAPPLE_OFFLINE=1 plays alone.
 
@@ -26,6 +30,8 @@ use bevy::{
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
+mod debris;
+mod injury;
 mod net;
 mod pedestrians;
 mod streets;
@@ -96,7 +102,13 @@ fn main() {
                 }),
         )
         .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
-        .add_plugins((traffic::TrafficPlugin, pedestrians::PedestriansPlugin, net::NetPlugin))
+        .add_plugins((
+            traffic::TrafficPlugin,
+            pedestrians::PedestriansPlugin,
+            net::NetPlugin,
+            debris::DebrisPlugin,
+            injury::InjuryPlugin,
+        ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
         .init_resource::<Aim>()
@@ -121,6 +133,7 @@ fn main() {
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
         .add_systems(Update, debug_wall.before(simulate).after(grapple_input))
+        .add_systems(Update, debug_destruction.before(simulate).after(grapple_input))
         .run();
 }
 
@@ -219,6 +232,146 @@ fn debug_wall(
             }
         }
         9 => {
+            exit.write(AppExit::Success);
+            *stage = 10;
+        }
+        _ => {}
+    }
+}
+
+/// With GRAPPLE_AUTOPILOT_TEST=crash: fly into a wall hard enough to lose a limb, then
+/// hard enough to die. With GRAPPLE_AUTOPILOT_TEST=wreck: ram a car, then splatter a
+/// pedestrian. Logs what happened and saves screenshots.
+fn debug_destruction(
+    mut commands: Commands,
+    time: Res<Time>,
+    city: Res<City>,
+    cars: Res<traffic::CarColliders>,
+    peds: Query<(&Transform, &pedestrians::Pedestrian), Without<Player>>,
+    mayhem: Res<debris::Mayhem>,
+    mut rig: ResMut<CamRig>,
+    mut player: Single<(&mut Player, &mut Transform, &injury::Injuries)>,
+    mut stage: Local<u32>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(dir) = std::env::var("GRAPPLE_AUTOPILOT") else {
+        return;
+    };
+    let test = std::env::var("GRAPPLE_AUTOPILOT_TEST").unwrap_or_default();
+    if test != "crash" && test != "wreck" {
+        return;
+    }
+    let t = time.elapsed_secs();
+    let (ref mut p, ref mut tf, inj) = *player;
+    let mut shot = |name: &str| {
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/shot_{name}.png")));
+    };
+    let report = |what: &str, inj: &injury::Injuries| {
+        info!(
+            "{what}: lost={:04b} dead={:?} | splattered={} wrecked={} deaths={}",
+            inj.lost, inj.dead, mayhem.splattered, mayhem.wrecked, mayhem.deaths
+        );
+    };
+    // Fly at the +x face of a tall building at `speed`.
+    let crash = |p: &mut Player, tf: &mut Transform, rig: &mut CamRig, speed: f32| {
+        let wall = city
+            .boxes
+            .iter()
+            .filter(|(min, max)| max.y > 30.0 && min.y == 0.0 && max.z - min.z > 15.0)
+            .min_by(|a, b| a.0.length().total_cmp(&b.0.length()))
+            .copied();
+        if let Some((min, max)) = wall {
+            tf.translation = Vec3::new(max.x + 4.0, 10.0, (min.z + max.z) * 0.5);
+            p.vel = Vec3::new(-speed, 0.0, 0.0);
+            p.grounded = false;
+            rig.yaw = std::f32::consts::FRAC_PI_2; // look along -x, at the wall
+            rig.pitch = -0.1;
+            info!("crash: into wall at x={:.1} at {speed} m/s", max.x);
+        }
+    };
+
+    match (test.as_str(), *stage) {
+        ("crash", 0) if t > 0.8 => {
+            crash(p, tf, &mut rig, 38.0);
+            *stage = 1;
+        }
+        ("crash", 1) if t > 1.3 => {
+            report("after 38 m/s crash", inj);
+            shot("limb");
+            *stage = 2;
+        }
+        ("crash", 2) if t > 2.0 => {
+            crash(p, tf, &mut rig, 60.0);
+            *stage = 3;
+        }
+        ("crash", 3) if t > 2.6 => {
+            report("after 60 m/s crash", inj);
+            shot("death");
+            *stage = 4;
+        }
+        ("crash", 4) if t > 7.5 => {
+            report("after respawn delay", inj);
+            *stage = 9;
+        }
+        ("wreck", 0) if t > 0.8 => {
+            // Nearest moving car: come at its side, aiming where it will be.
+            let car = cars
+                .0
+                .iter()
+                .filter(|c| c.vel.length() > 5.0)
+                .min_by(|a, b| a.center.distance(tf.translation).total_cmp(&b.center.distance(tf.translation)));
+            if let Some(car) = car {
+                let side = car.rot * Vec3::X;
+                let target = car.center + car.vel * 0.12;
+                // A little above the car's centre, so we don't touch the street first.
+                tf.translation = target + side * 4.8 + Vec3::Y * 1.0;
+                p.vel = -side * 40.0;
+                p.grounded = false;
+                rig.yaw = (side.x).atan2(side.z);
+                rig.pitch = -0.2;
+                info!("wreck: ramming car at {:.1}", car.center);
+            }
+            *stage = 1;
+        }
+        ("wreck", 1) if t > 1.15 => {
+            report("after ramming car", inj);
+            shot("wreck");
+            *stage = 2;
+        }
+        ("wreck", 2) if t > 2.0 => {
+            let nearest = peds
+                .iter()
+                .filter(|(_, ped)| matches!(ped.state, pedestrians::PedState::Walking))
+                .min_by(|a, b| {
+                    a.0.translation
+                        .distance_squared(tf.translation)
+                        .total_cmp(&b.0.translation.distance_squared(tf.translation))
+                });
+            if let Some((ptf, _)) = nearest {
+                let to = Vec3::new(ptf.translation.x - tf.translation.x, 0.0, ptf.translation.z - tf.translation.z)
+                    .normalize_or(Vec3::X);
+                // Airborne, so running friction doesn't bleed off the speed.
+                tf.translation = ptf.translation - to * 6.0 + Vec3::Y * 0.9;
+                p.vel = to * 36.0;
+                p.grounded = false;
+                rig.yaw = (-to.x).atan2(-to.z);
+                rig.pitch = -0.15;
+                info!("wreck: running into pedestrian at {:.1}", ptf.translation);
+            }
+            *stage = 3;
+        }
+        ("wreck", 3) if t > 2.45 => {
+            report("after hitting pedestrian", inj);
+            shot("splat");
+            *stage = 9;
+        }
+        (_, 9) if t > 8.5 => {
+            exit.write(AppExit::Success);
+            *stage = 10;
+        }
+        ("wreck", 9) if t > 3.5 => {
             exit.write(AppExit::Success);
             *stage = 10;
         }
@@ -372,6 +525,33 @@ fn debug_autopilot(
 #[derive(Resource)]
 struct City {
     boxes: Vec<(Vec3, Vec3)>,
+    /// Indices into `boxes` for each block cell (x * BLOCKS + z).
+    cells: Vec<Vec<usize>>,
+}
+
+impl City {
+    fn new(boxes: Vec<(Vec3, Vec3)>) -> Self {
+        let mut cells = vec![Vec::new(); (BLOCKS * BLOCKS) as usize];
+        for (i, &(min, max)) in boxes.iter().enumerate() {
+            let b = streets::block_at((min + max) * 0.5);
+            if streets::block_in_grid(b) {
+                cells[(b.x * BLOCKS + b.y) as usize].push(i);
+            }
+        }
+        Self { boxes, cells }
+    }
+
+    /// The boxes in the block cell containing `pos`. Every building sits inside one
+    /// cell's lot, so this is all that a small object at `pos` can touch.
+    fn boxes_near(&self, pos: Vec3) -> impl Iterator<Item = &(Vec3, Vec3)> {
+        let b = streets::block_at(pos);
+        let cell: &[usize] = if streets::block_in_grid(b) {
+            &self.cells[(b.x * BLOCKS + b.y) as usize]
+        } else {
+            &[]
+        };
+        cell.iter().map(|&i| &self.boxes[i])
+    }
 }
 
 #[derive(Component)]
@@ -619,7 +799,7 @@ fn setup_city(
             }
         }
     }
-    commands.insert_resource(City { boxes });
+    commands.insert_resource(City::new(boxes));
 
     commands.spawn((
         Mesh3d(meshes.add(mesh.into_mesh())),
@@ -672,6 +852,7 @@ fn setup_player(
                 ground_vel: Vec3::ZERO,
                 wall: default(),
             },
+            injury::Injuries::default(),
             Transform::from_translation(SPAWN + Vec3::Y * PLAYER_RADIUS),
             Visibility::default(),
         ))
@@ -745,16 +926,18 @@ fn spawn_avatar(b: &mut ChildSpawnerCommands, parts: &AvatarParts, suit: Handle<
         Transform::from_xyz(0.0, 0.72, 0.0),
     ));
     // Legs
-    for x in [-0.14, 0.14] {
+    for (x, limb) in [(-0.14, injury::LEFT_LEG), (0.14, injury::RIGHT_LEG)] {
         b.spawn((
+            injury::Limb(limb),
             Mesh3d(parts.leg.clone()),
             MeshMaterial3d(parts.dark.clone()),
             Transform::from_xyz(x, -0.62, 0.0),
         ));
     }
     // Arms raised up, as if holding the rope
-    for x in [-0.32, 0.32] {
+    for (x, limb) in [(-0.32, injury::LEFT_ARM), (0.32, injury::RIGHT_ARM)] {
         b.spawn((
+            injury::Limb(limb),
             Mesh3d(parts.arm.clone()),
             MeshMaterial3d(suit.clone()),
             Transform::from_xyz(x, 0.6, 0.0),
@@ -1044,23 +1227,16 @@ fn grapple_input(
     look: Res<MouseLook>,
     aim: Res<Aim>,
     mut grapple: ResMut<Grapple>,
-    mut player: Single<(&mut Player, &mut Transform)>,
-    mut rig: ResMut<CamRig>,
+    mut player: Single<(&mut Player, &Transform, &injury::Injuries)>,
 ) {
-    let (ref mut p, ref mut tf) = *player;
-
-    if keys.just_pressed(KeyCode::KeyR) {
-        tf.translation = SPAWN + Vec3::Y * PLAYER_RADIUS;
-        p.vel = Vec3::ZERO;
-        *grapple = Grapple::Idle;
-        *rig = CamRig::default();
-        return;
-    }
-    if !look.captured {
+    // R (respawn) is handled in injury.rs.
+    let (ref mut p, tf, inj) = *player;
+    if !look.captured || inj.is_dead() {
         return;
     }
 
-    if mouse.just_pressed(MouseButton::Left) {
+    // Firing the hook takes at least one arm.
+    if mouse.just_pressed(MouseButton::Left) && inj.arms() > 0 {
         if let Some(target) = aim.0 {
             *grapple = Grapple::Flying {
                 pos: tf.translation + Vec3::Y * 0.8,
@@ -1089,9 +1265,14 @@ fn simulate(
     rig: Res<CamRig>,
     mut debug: ResMut<DebugInput>,
     mut grapple: ResMut<Grapple>,
-    player: Single<(&mut Player, &mut Transform)>,
+    mut impacts: ResMut<injury::Impacts>,
+    mut car_hits: ResMut<traffic::CarHits>,
+    player: Single<(&mut Player, &mut Transform, &injury::Injuries)>,
 ) {
-    let (mut p_ref, mut tf) = player.into_inner();
+    let (mut p_ref, mut tf, inj) = player.into_inner();
+    if inj.is_dead() {
+        return;
+    }
     let p: &mut Player = &mut p_ref;
     let dt_total = time.delta_secs().min(0.1);
 
@@ -1117,8 +1298,10 @@ fn simulate(
 
     if jump {
         if p.grounded {
-            p.vel.y = JUMP_SPEED;
-            p.grounded = false;
+            if inj.jump_factor() > 0.0 {
+                p.vel.y = JUMP_SPEED * inj.jump_factor();
+                p.grounded = false;
+            }
         } else if matches!(*grapple, Grapple::Idle) {
             p.wall.try_jump(&mut p.vel, input);
         }
@@ -1183,7 +1366,7 @@ fn simulate(
                     SPRINT_SPEED
                 } else {
                     RUN_SPEED
-                };
+                } * inj.run_factor();
                 let target = input * speed + Vec3::new(p.ground_vel.x, 0.0, p.ground_vel.z);
                 let horiz = Vec3::new(p.vel.x, 0.0, p.vel.z);
                 let new = horiz.lerp(target, (12.0 * dt).min(1.0));
@@ -1231,6 +1414,8 @@ fn simulate(
                 pos = fixed;
                 let into = p.vel.dot(normal);
                 if into < 0.0 {
+                    let surface = if normal.y > 0.7 { injury::Surface::Landing } else { injury::Surface::Wall };
+                    impacts.record(-into, surface);
                     p.vel -= normal * into;
                 }
                 if normal.y > 0.7 {
@@ -1244,6 +1429,9 @@ fn simulate(
                 // Match the car's speed along the contact: a moving car shoves you.
                 let into = (p.vel - car.vel).dot(normal);
                 if into < 0.0 {
+                    let surface = if normal.y > 0.7 { injury::Surface::Landing } else { injury::Surface::Wall };
+                    impacts.record(-into, surface);
+                    car_hits.0.push((car.entity, -into, p.vel));
                     p.vel -= normal * into;
                     if into < -6.0 && normal.y < 0.5 {
                         p.vel.y += 4.0; // hit hard from the side: get bumped into the air
@@ -1258,6 +1446,7 @@ fn simulate(
         let floor = streets::ground_height(pos) + PLAYER_RADIUS;
         if pos.y < floor {
             pos.y = floor;
+            impacts.record(-p.vel.y, injury::Surface::Landing);
             p.vel.y = p.vel.y.max(0.0);
             p.grounded = true;
         }
@@ -1369,6 +1558,8 @@ fn update_hud(
     grapple: Res<Grapple>,
     player: Single<&Player>,
     knocked: Res<pedestrians::KnockCount>,
+    mayhem: Res<debris::Mayhem>,
+    injuries: Single<&injury::Injuries>,
     net: Option<Res<net::Net>>,
     diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut crosshair: Single<&mut BackgroundColor, With<Crosshair>>,
@@ -1393,12 +1584,19 @@ fn update_hud(
         Some(net) => format!("players: {}", net.peer_count() + 1),
         None => "offline".into(),
     };
-    text.0 = format!(
-        "{:>3.0} m/s  |  {}  |  knocked down: {}  |  {}  |  {:.0} fps",
+    let mut hud = format!(
+        "{:>3.0} m/s  |  {}  |  knocked down: {}  |  splattered: {}  |  cars wrecked: {}  |  deaths: {}  |  {}  |  {:.0} fps",
         player.vel.length(),
         state,
         knocked.0,
+        mayhem.splattered,
+        mayhem.wrecked,
+        mayhem.deaths,
         online,
         fps
     );
+    if let Some(status) = injuries.describe() {
+        hud = format!("{status}\n{hud}");
+    }
+    text.0 = hud;
 }
