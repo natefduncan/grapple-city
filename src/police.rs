@@ -574,6 +574,7 @@ fn hurt_police(
     mut commands: Commands,
     blasts: Res<Blasts>,
     cars: Res<CarColliders>,
+    hazards: Res<crate::rubble::Hazards>,
     player: Single<(&Transform, &Player), Without<Cop>>,
     mut cops: Query<(Entity, &mut Cop, &mut Grabbable, &Transform)>,
     parts: MeshParts,
@@ -600,6 +601,11 @@ fn hurt_police(
         for car in &cars.0 {
             if car.vel.length() > 7.0 && car.push_sphere(centre, 0.45).is_some() {
                 fling = Some(car.vel * 1.2 + Vec3::Y * 6.0);
+            }
+        }
+        for &(c, r, vel, mass) in &hazards.0 {
+            if c.distance(centre) < r + 0.45 && vel.length() * (mass / (mass + 1.0)) > 10.0 {
+                fling = Some(vel + Vec3::Y * 4.0);
             }
         }
         if centre.distance(ptf.translation) < PLAYER_RADIUS + 0.45 {

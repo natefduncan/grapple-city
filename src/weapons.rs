@@ -419,11 +419,11 @@ pub(crate) fn explode(
             let loud = 0.4 + (damage.fallen.len() as f32 / 200.0).min(0.6);
             sound::play(&mut commands, Sfx::Crumble, Some(at), loud);
         }
+        // The pieces that fell: real rubble, pushed the same way in every game.
+        let mut seeded = crate::rubble::blast_rng(at);
         for (centre, size, color) in damage.fallen {
             let m = material(color, &mut materials);
-            let vel = away(centre) * rng.random_range(0.5..3.0) + Vec3::new(rng.random_range(-1.0..1.0), 0.0, rng.random_range(-1.0..1.0));
-            let tf = Transform::from_translation(centre).with_scale(Vec3::splat(size));
-            debris::spawn_piece(&mut commands, fx.cube.clone(), m, tf, vel, size * 0.5, &mut rng);
+            crate::rubble::spawn_rubble(&mut commands, fx.cube.clone(), m, centre, size, at, &mut seeded);
         }
 
         // A hook in something that's gone comes loose. (A hook in a person or a car comes

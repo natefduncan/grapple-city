@@ -64,6 +64,7 @@ mod birds;
 mod planes;
 mod vehicles;
 mod police;
+mod rubble;
 mod tow;
 mod weapons;
 mod wire;
@@ -172,6 +173,7 @@ fn main() {
             planes::PlanesPlugin,
             vehicles::VehiclesPlugin,
             police::PolicePlugin,
+            rubble::RubblePlugin,
         ))
         .add_plugins((
             graphics::GraphicsPlugin,
