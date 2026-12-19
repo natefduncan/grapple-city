@@ -198,7 +198,7 @@ fn flock_centre(f: u8, t: f32) -> Vec3 {
     let a = f as f32 / FLOCKS as f32 * std::f32::consts::TAU;
     let home = Vec2::from_angle(a) * EDGE * 0.45;
     let wander = Vec2::from_angle(t * 0.03 + a * 2.0) * EDGE * 0.35;
-    let h = 45.0 + 30.0 * (t * 0.05 + a).sin();
+    let h = 55.0 + 25.0 * (t * 0.05 + a).sin();
     Vec3::new(home.x + wander.x, h, home.y + wander.y)
 }
 

@@ -1125,6 +1125,7 @@ mod tests {
             vel: Vec3::new(10.0, -4.0, 0.25),
             rot: Quat::from_rotation_y(1.2),
             hook: Some(Vec3::new(5.0, 60.0, 7.0)),
+            hook2: Some(Vec3::new(-5.0, 40.0, 2.0)),
             injury: 0b1_0101,
             events: vec![
                 (7, NetEvent::Fire { rocket: 3, from: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X }),
@@ -1156,13 +1157,13 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"hello").is_none());
-        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None });
+        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None });
         bytes[4] = VERSION + 1;
         assert!(decode(&bytes).is_none());
         bytes[4] = VERSION;
         bytes[5] = KIND_WORLD;
         assert!(decode(&bytes).is_none());
-        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None })[..30];
+        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None })[..30];
         assert!(decode(truncated).is_none());
     }
 }
