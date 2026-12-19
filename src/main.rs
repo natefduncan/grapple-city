@@ -66,6 +66,7 @@ mod vehicles;
 mod police;
 mod rubble;
 mod ground;
+mod lod;
 mod tow;
 mod weapons;
 mod wire;
@@ -176,6 +177,7 @@ fn main() {
             police::PolicePlugin,
             rubble::RubblePlugin,
             ground::GroundPlugin,
+            lod::LodPlugin,
         ))
         .add_plugins((
             graphics::GraphicsPlugin,
