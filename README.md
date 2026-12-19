@@ -1,1 +1,92 @@
 # grapple-city
+
+A low-fi prototype of swinging through a city with a grappling hook, built with
+[Bevy](https://bevyengine.org/) 0.20. Supports peer-to-peer multiplayer over a LAN.
+
+## Building
+
+You need a recent stable Rust toolchain (edition 2024) from [rustup](https://rustup.rs/).
+
+### Windows
+
+```sh
+cargo run --release
+```
+
+### Linux
+
+Install Bevy's system dependencies first (Debian/Ubuntu shown; see
+[Bevy's Linux guide](https://github.com/bevyengine/bevy/blob/main/docs/linux_dependencies.md)
+for other distros):
+
+```sh
+sudo apt install g++ pkg-config libx11-dev libasound2-dev libudev-dev libxkbcommon-x11-0 libwayland-dev libxkbcommon-dev
+```
+
+On ARM64 Linux (`aarch64-unknown-linux-gnu`), `.cargo/config.toml` links with clang and
+[mold](https://github.com/rui314/mold) for faster builds, so install them as well:
+
+```sh
+sudo apt install clang mold
+```
+
+Then:
+
+```sh
+cargo run --release
+```
+
+### From WSL, running natively on Windows
+
+Under WSL the game falls back to a slow software renderer and can't lock the mouse.
+`run-windows.sh` cross-compiles a Windows build from WSL and launches it on Windows,
+where it gets the real GPU:
+
+```sh
+rustup target add aarch64-pc-windows-msvc
+cargo install cargo-xwin
+./run-windows.sh            # dev build
+./run-windows.sh --release  # optimised build
+```
+
+The script targets ARM64 Windows; change `TARGET` in it to `x86_64-pc-windows-msvc` for
+an x86-64 PC. `cargo-xwin` downloads Microsoft's CRT and Windows SDK on first use, which
+means accepting Microsoft's licence. Any `GRAPPLE_*` environment variables are passed
+through to the game.
+
+### Tests
+
+```sh
+cargo test
+```
+
+## Controls
+
+| Input        | Action                                                        |
+|--------------|---------------------------------------------------------------|
+| Mouse        | Look around (click to capture the mouse, Esc to release)      |
+| Arrow keys   | Look around                                                   |
+| Left mouse   | Fire the grappling hook; hold to stay attached                |
+| Right mouse  | Reel the rope in                                              |
+| W A S D      | Run, steer in the air, pump your swing                        |
+| Shift        | Sprint                                                        |
+| Space        | Jump; wall jump while wall running                            |
+| R            | Respawn                                                       |
+| F11          | Toggle fullscreen                                             |
+
+## Multiplayer (LAN)
+
+Start the game on two or more computers on the same network and they find each other
+automatically; the HUD shows how many players are connected. There's no host: every game
+is an equal peer.
+
+- On Windows, allow the game through the firewall (private networks) when asked.
+- The game uses UDP ports 47777–47780, so up to four copies can run on one machine.
+- If players can't see each other (some networks block broadcasts), list the other
+  computers explicitly: `GRAPPLE_PEERS=192.168.1.20,other-pc`.
+- `GRAPPLE_OFFLINE=1` turns networking off.
+- Running the game inside WSL2 can't reach other computers, because WSL2 is behind its own
+  NAT. Use `run-windows.sh` instead.
+
+Buildings are the same for everyone. Traffic and pedestrians are simulated separately by
+each game and aren't kept in step.
