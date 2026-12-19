@@ -615,9 +615,16 @@ fn complete(key: &str, model: &str, messages: serde_json::Value, max_tokens: u32
         "max_tokens": max_tokens,
         "temperature": 1.0,
     });
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(if cfg!(windows) { ureq::tls::TlsProvider::NativeTls } else { ureq::tls::TlsProvider::Rustls })
-        .build();
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    // On Windows, schannel checks the certificate against Windows' own trusted roots:
+    // given a separate root list instead it fails to match OpenRouter's chain ("unable
+    // to find any user-specified roots in the final cert chain").
+    let tls = if cfg!(windows) {
+        TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier)
+    } else {
+        TlsConfig::builder().provider(TlsProvider::Rustls)
+    }
+    .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(15)))
