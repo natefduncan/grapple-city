@@ -13,6 +13,7 @@
 //!   L1 or L3      sprint
 //!   Triangle      respawn
 //!   Share         toggle fullscreen
+//!   Options       pause menu (see menu.rs)
 //!   D-pad up      air trick: Lily Pad Flip      (see tricks.rs)
 //!   D-pad L / R   air trick: Starfish Roll
 //!   D-pad down    air trick: Tadpole Twister
@@ -60,7 +61,7 @@ fn deadzone(v: Vec2) -> Vec2 {
     v / len * scaled
 }
 
-fn read_pads(
+pub(crate) fn read_pads(
     gamepads: Query<&Gamepad>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut pad: ResMut<Pad>,

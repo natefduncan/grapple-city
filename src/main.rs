@@ -1,7 +1,8 @@
 //! Grapple City: a low-fi prototype of swinging through a city with a grappling hook.
 //!
 //! Controls:
-//!   Mouse        look around (click the window to capture the mouse, Esc to release)
+//!   Mouse        look around (click the window to capture the mouse)
+//!   Esc          pause menu (settings; the game keeps running), see menu.rs
 //!   Arrow keys   look around (works even where the mouse can't be captured)
 //!   F11          toggle fullscreen
 //!   Left mouse   fire the grappling hook at the crosshair; hold to stay attached, release to let go
@@ -35,9 +36,11 @@ mod city;
 mod debris;
 mod facade;
 mod injury;
+mod menu;
 mod net;
 mod pad;
 mod pedestrians;
+mod settings;
 mod sky;
 mod streets;
 mod traffic;
@@ -127,6 +130,8 @@ fn main() {
             anim::AnimPlugin,
             sky::SkyPlugin,
             tricks::TricksPlugin,
+            settings::SettingsPlugin,
+            menu::MenuPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -954,10 +959,10 @@ fn setup_hud(mut commands: Commands, target: Res<SceneTarget>) {
     ));
     commands.spawn((
         Text::new(
-            "Click to capture mouse (Esc releases) | Mouse / arrows: look | LMB hold: grapple | \
+            "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
              RMB: reel in | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
              Controller: L stick move | R stick look | R2 grapple | L2 reel | X jump | L1/L3 sprint | \
-             R1 bazooka | Triangle respawn\n\
+             R1 bazooka | Triangle respawn | Options menu\n\
              Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister",
         ),
         TextFont {
@@ -995,7 +1000,6 @@ fn capture_mouse(
     mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
     mut look: ResMut<MouseLook>,
 ) {
     if mouse.just_pressed(MouseButton::Left) && !look.captured {
@@ -1008,7 +1012,8 @@ fn capture_mouse(
         // The click that captures the mouse shouldn't also fire the hook.
         mouse.clear_just_pressed(MouseButton::Left);
     }
-    if keys.just_pressed(KeyCode::Escape) || !window.focused {
+    // Esc opens the pause menu, which lets go of the mouse itself (menu.rs).
+    if !window.focused {
         look.captured = false;
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
@@ -1023,6 +1028,7 @@ fn camera_look(
     window: Single<&Window, With<PrimaryWindow>>,
     mut look: ResMut<MouseLook>,
     mut rig: ResMut<CamRig>,
+    settings: Res<settings::Settings>,
 ) {
     let dt = time.delta_secs();
     let mut turn = Vec2::ZERO; // radians: x = yaw left, y = pitch up
@@ -1033,9 +1039,10 @@ fn camera_look(
     turn.y += axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * KEY_LOOK_SPEED * dt;
 
     // Right stick, with a squared response for fine aiming near the centre.
+    let invert = if settings.invert_y { -1.0 } else { 1.0 };
     let stick = pad.look * pad.look.length();
-    turn.x -= stick.x * PAD_LOOK_SPEED * dt;
-    turn.y += stick.y * PAD_LOOK_SPEED * dt;
+    turn.x -= stick.x * PAD_LOOK_SPEED * settings.pad_look * dt;
+    turn.y += stick.y * PAD_LOOK_SPEED * settings.pad_look * invert * dt;
 
     let cursor_pos = window.cursor_position();
     if look.captured {
@@ -1046,7 +1053,7 @@ fn camera_look(
                 delta = now - before;
             }
         }
-        turn -= delta * MOUSE_SENS;
+        turn -= delta * Vec2::new(1.0, invert) * MOUSE_SENS * settings.mouse_sens;
 
         // Without a working pointer lock the cursor eventually hits the screen edge
         // and stops moving; keep turning while it sits there.
@@ -1457,6 +1464,7 @@ fn update_camera(
     player: Single<(&Transform, &Player), Without<Camera3d>>,
     camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
     shake: Res<weapons::Shake>,
+    settings: Res<settings::Settings>,
 ) {
     let (ptf, p) = *player;
     let (mut ctf, mut proj) = camera.into_inner();
@@ -1493,7 +1501,7 @@ fn update_camera(
 
     // Widen the field of view with speed for a sense of velocity.
     if let Projection::Perspective(ref mut persp) = *proj {
-        let want_fov = (70.0 + 20.0 * (speed / MAX_SPEED)).to_radians();
+        let want_fov = (settings.fov + 20.0 * (speed / MAX_SPEED)).to_radians();
         persp.fov += (want_fov - persp.fov) * (4.0 * dt).min(1.0);
     }
 }

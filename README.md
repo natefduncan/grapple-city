@@ -64,7 +64,7 @@ cargo test
 
 | Input        | Action                                                        |
 |----------------------|---------------------------------------------------------|
-| Mouse        | Look around (click to capture the mouse, Esc to release)      |
+| Mouse        | Look around (click to capture the mouse)                      |
 | Arrow keys   | Look around                                                   |
 | Left mouse   | Fire the grappling hook; hold to stay attached                |
 | Right mouse  | Reel the rope in                                              |
@@ -74,6 +74,7 @@ cargo test
 | F or middle mouse | Fire the bazooka (works while swinging)                  |
 | R            | Respawn                                                       |
 | F11          | Toggle fullscreen                                             |
+| Esc          | Pause menu (see below)                                        |
 
 ### Controller
 
@@ -92,6 +93,16 @@ capture is needed.
 | R1           | Fire the bazooka                                              |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
+| Options      | Pause menu                                                    |
+
+### Pause menu
+
+Esc (or Options on a controller) opens the menu. The game is multiplayer, so it doesn't
+stop time: the world keeps going while you're in it, and Pip just stands there. It has
+mouse sensitivity, controller look speed, invert look, field of view and fullscreen, plus
+Resume and Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
+Cross to pick, Esc or Circle to go back; or point and click. Settings are saved to
+`settings.txt` in the folder you run the game from.
 
 ### Air tricks
 
