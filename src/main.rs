@@ -78,6 +78,7 @@ mod tow;
 mod weapons;
 mod wire;
 mod world;
+mod regions;
 
 use city::{raycast, City};
 
@@ -195,6 +196,7 @@ fn main() {
             density::DensityPlugin,
             interiors::InteriorsPlugin,
             arsenal::ArsenalPlugin,
+            regions::RegionsPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -814,14 +816,14 @@ fn setup_player(
         Msaa::Off,
         Projection::Perspective(PerspectiveProjection {
             fov: 70f32.to_radians(),
-            far: 2000.0,
+            far: 3000.0,
             ..default()
         }),
         DistanceFog {
             color: Color::srgb(0.62, 0.72, 0.82),
             falloff: FogFalloff::Linear {
-                start: 180.0,
-                end: 520.0,
+                start: 380.0,
+                end: 1500.0,
             },
             ..default()
         },
@@ -1447,6 +1449,7 @@ fn simulate(
             } else {
                 RUN_SPEED
             } * inj.run_factor();
+            let speed = if regions::water_at(pos) && pos.y < regions::WATER + 1.0 { speed * 0.5 } else { speed };
             let target = input * speed + Vec3::new(p.ground_vel.x, 0.0, p.ground_vel.z);
             let horiz = Vec3::new(p.vel.x, 0.0, p.vel.z);
             let new = horiz.lerp(target, (12.0 * dt).min(1.0));
@@ -1504,10 +1507,13 @@ fn simulate(
                 }
             }
         }
-        let floor = streets::ground_height(pos) + PLAYER_RADIUS;
+        let ground = streets::ground_height(pos) + PLAYER_RADIUS;
+        let floor = if regions::water_at(pos) { ground.max(regions::WATER + 0.45) } else { ground };
         if pos.y < floor {
             pos.y = floor;
-            impacts.record(-p.vel.y, injury::Surface::Landing);
+            if floor == ground {
+                impacts.record(-p.vel.y, injury::Surface::Landing);
+            }
             p.vel.y = p.vel.y.max(0.0);
             p.grounded = true;
         }
@@ -1653,7 +1659,7 @@ fn update_camera(
         .map(|t| (t - 0.4).max(0.5))
         .unwrap_or(rig.distance);
     let mut cam_pos = pivot + back * dist;
-    cam_pos.y = cam_pos.y.max(0.3);
+    cam_pos.y = cam_pos.y.max(streets::ground_height(cam_pos) + 0.3);
 
     // Explosions shake the camera.
     let jolt = shake.0 * shake.0;

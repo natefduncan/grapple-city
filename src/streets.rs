@@ -52,6 +52,12 @@ pub fn ground_height(p: Vec3) -> f32 {
 
 /// Height of the street level at `p` as built: 0 on the street, a little up on sidewalks.
 pub fn surface_height(p: Vec3) -> f32 {
+    if !crate::regions::in_city(p.xz()) {
+        return crate::regions::terrain_height(p.xz());
+    }
+    if crate::regions::in_canal(p.xz()) && (!crate::regions::at_bridge(p.z) || p.y < -0.65) {
+        return crate::regions::BED;
+    }
     let b = block_at(p);
     if !block_in_grid(b) {
         return 0.0;

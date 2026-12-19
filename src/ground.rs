@@ -93,7 +93,7 @@ pub fn dig(at: Vec3, radius: f32) {
         for cz in lo.y..=hi.y {
             for cx in lo.x..=hi.x {
                 let centre = Vec3::new((cx as f32 + 0.5) * CELL, 0.0, (cz as f32 + 0.5) * CELL);
-                if centre.x.abs() > AREA || centre.z.abs() > AREA {
+                if !crate::regions::in_city(centre.xz()) || crate::regions::in_canal(centre.xz()) {
                     continue;
                 }
                 let d2 = (centre.x - at.x).powi(2) + (centre.z - at.z).powi(2);
@@ -241,6 +241,9 @@ fn build_ground(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mats: 
                 })
                 .copied()
                 .collect();
+            if flats.is_empty() && walls.is_empty() {
+                continue;
+            }
             let mesh = meshes.add(region_mesh(&flats, &walls, min).into_mesh());
             commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mats.plain()), Transform::default()));
             regions.0.insert(key, (flats, walls, mesh));

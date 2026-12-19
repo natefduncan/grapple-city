@@ -29,7 +29,7 @@ use crate::{
     traffic::{self, Car, CarAssets, CarBox, CarColliders, CarHits, CarRespawns},
     weapons::Blasts,
     world::{GoneIn, Shared, GONE_CAR, GONE_PARKED},
-    Player, PlayerBody, BLOCKS, BLOCK_SIZE, GRAVITY,
+    Player, PlayerBody, GRAVITY,
 };
 
 pub const RIDE_CAR: u8 = 1;
@@ -58,12 +58,7 @@ const ROPE_SHARE_PLANE: f32 = 0.06;
 const ABANDONED_FOR: f32 = 90.0;
 /// A parked plane is replaced this long after it's taken.
 const PARKED_RETURN: f32 = 60.0;
-const EDGE: f32 = BLOCKS as f32 * BLOCK_SIZE * 0.5;
-/// Where the planes park (outside the city), and which way they face.
-const PARKED: [(Vec3, Vec3); 2] = [
-    (Vec3::new(EDGE + 45.0, 0.0, -30.0), Vec3::NEG_Z),
-    (Vec3::new(-EDGE - 45.0, 0.0, 40.0), Vec3::Z),
-];
+const PARKED: [(Vec3, Vec3); 6] = crate::regions::PARKED_PLANES;
 
 /// What other players need to draw your vehicle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -414,9 +409,8 @@ fn drive_car(
         // Turning: faster the faster you go (up to a point), backwards in reverse.
         let rate = (v_f / 5.0).clamp(-1.0, 1.0) * (1.9 - v_f.abs() / CAR_TOP_SPEED * 0.8);
         d.yaw -= steer * rate * dt * if handbrake { 1.5 } else { 1.0 };
-    } else {
-        v_y -= GRAVITY * dt;
     }
+    v_y -= GRAVITY * dt;
     let fwd = forward(d.yaw);
     let right = Vec3::new(-fwd.z, 0.0, fwd.x);
     d.vel = fwd * v_f + right * v_s + Vec3::Y * v_y;
@@ -454,11 +448,14 @@ fn drive_car(
         }
     }
     let floor = ground_height(pos);
+    let was_grounded = d.grounded;
     d.grounded = pos.y <= floor + 0.05;
     if pos.y < floor {
         damage += (-d.vel.y - 14.0).max(0.0) * 3.0;
         pos.y = floor;
-        d.vel.y = d.vel.y.max(0.0);
+        // Carry the uphill velocity over a ramp crest so a fast car can jump.
+        let slope = (floor - ground_height(tf.translation)) / dt.max(1e-4);
+        d.vel.y = if was_grounded && !crate::regions::in_city(pos.xz()) { slope.clamp(0.0, 14.0) } else { 0.0 };
         d.grounded = true;
     }
     d.health -= damage;
@@ -645,7 +642,7 @@ fn taken(
 
 /// Seconds until each parking spot gets a plane again (0: it has one, or should).
 #[derive(Resource, Default)]
-struct ParkedReturn([f32; 2]);
+struct ParkedReturn([f32; PARKED.len()]);
 
 /// Keeps a plane in each parking spot (a while after one is taken).
 fn park_planes(

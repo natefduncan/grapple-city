@@ -25,7 +25,7 @@ pub struct Kind {
 
 pub const KINDS: [Kind; 4] = [
     Kind { key: "bird_density", base: 180.0, max_pct: 300 },
-    Kind { key: "plane_density", base: 2.0, max_pct: 400 },
+    Kind { key: "plane_density", base: 4.0, max_pct: 400 },
     Kind { key: "ped_density", base: 600.0, max_pct: 200 },
     Kind { key: "car_density", base: 120.0, max_pct: 250 },
 ];
@@ -123,7 +123,7 @@ mod tests {
     fn counts_scale_with_percent() {
         assert_eq!(count(PEDS, 100), 600);
         assert_eq!(count(PEDS, 0), 0);
-        assert_eq!(count(PLANES, 250), 5);
+        assert_eq!(count(PLANES, 250), 10);
         assert_eq!(Density([50, 100, 200, 10]).count(CARS), 12);
     }
 }

@@ -70,6 +70,8 @@ pub struct Plane {
     goal: Vec2,
     /// Followers: the host's latest word (position, rotation).
     target: Option<(Vec3, Quat)>,
+    /// Seconds along the airport circuit, for the two runway aircraft.
+    airport_time: Option<f32>,
 }
 
 #[derive(Resource)]
@@ -132,7 +134,7 @@ fn spawn_plane(commands: &mut Commands, assets: &PlaneAssets, id: u16, at: Vec3,
     g.net = Some(id);
     let e = commands
         .spawn((
-            Plane { id, heading, goal: Vec2::ZERO, target: None },
+            Plane { id, heading, goal: Vec2::ZERO, target: None, airport_time: None },
             g,
             MapDot { color: Color::srgb(0.4, 0.85, 1.0), size: 9.0 },
             Transform::from_translation(at).looking_to(dir, Vec3::Y),
@@ -211,11 +213,21 @@ fn spawn_due(
     }
     let dt = time.delta_secs();
     let mut rng = rand::rng();
-    let mut next = planes.iter().map(|(_, p, _)| p.id + 1).max().unwrap_or(0);
+    let mut used: Vec<u16> = planes.iter().map(|(_, p, _)| p.id).collect();
+    let mut next = used.iter().copied().max().map_or(2, |id| id.saturating_add(1).max(2));
     due.0.retain_mut(|t| {
         *t -= dt;
         if *t > 0.0 {
             return true;
+        }
+        if let Some(lane) = (0..2).find(|id| !used.contains(id)) {
+            let phase = if lane == 0 { 0.0 } else { 73.0 };
+            let at = crate::regions::airport_position(lane, phase);
+            let forward = crate::regions::airport_position(lane, phase + 0.1) - at;
+            let e = spawn_plane(&mut commands, &assets, lane, at, forward.z.atan2(forward.x));
+            commands.entity(e).insert(Plane { id: lane, heading: forward.z.atan2(forward.x), goal: Vec2::ZERO, target: None, airport_time: Some(phase) });
+            used.push(lane);
+            return false;
         }
         let a = rng.random_range(0.0..std::f32::consts::TAU);
         let at = Vec3::new(a.cos() * EDGE * 1.15, ALTITUDE + rng.random_range(-4.0..4.0), a.sin() * EDGE * 1.15);
@@ -250,6 +262,7 @@ fn fly_planes(
     let mut rng = rand::rng();
     let mut lost: Vec<Entity> = Vec::new();
     for (e, mut plane, mut g, mut tf) in &mut planes {
+        let tug = g.tug;
         g.tug = Vec3::ZERO;
         if !shared.host {
             // Fly along, and ease onto where the host says it is.
@@ -258,6 +271,23 @@ fn fly_planes(
                 let off = pos - tf.translation;
                 tf.translation += if off.length() > 30.0 { off } else { off * (4.0 * dt).min(1.0) };
                 tf.rotation = tf.rotation.slerp(rot, (6.0 * dt).min(1.0));
+            }
+        } else if let Some(phase) = plane.airport_time {
+            let previous = crate::regions::airport_position(plane.id, phase);
+            let next_phase = (phase + dt).rem_euclid(crate::regions::FLIGHT_DURATION);
+            let next = crate::regions::airport_position(plane.id, next_phase);
+            let offset = tf.translation - previous;
+            let wanted = next + offset * (-dt).exp() + tug * dt;
+            g.vel = (wanted - tf.translation) / dt.max(1e-4);
+            tf.translation = wanted;
+            let direction = crate::regions::airport_position(plane.id, next_phase + 0.15) - crate::regions::airport_position(plane.id, next_phase - 0.15);
+            let direction = direction.normalize_or(tf.forward().as_vec3());
+            plane.heading = direction.z.atan2(direction.x);
+            let rotation = Transform::default().looking_to(direction, Vec3::Y).rotation;
+            tf.rotation = tf.rotation.slerp(rotation, (6.0 * dt).min(1.0));
+            plane.airport_time = Some(next_phase);
+            if crashed(&city, &tf) {
+                lost.push(e);
             }
         } else {
             let pos = tf.translation;
@@ -393,14 +423,17 @@ fn write_plane(p: &Plane, g: &Grabbable, tf: &Transform, w: &mut Writer) {
     w.vec3(tf.translation);
     w.quat(tf.rotation);
     w.vec3(g.vel);
+    w.f32(p.airport_time.unwrap_or(-1.0));
 }
 
-fn read_plane(bytes: &[u8]) -> Option<(u16, f32, Vec3, Quat, Vec3)> {
+fn read_plane(bytes: &[u8]) -> Option<(u16, f32, Vec3, Quat, Vec3, Option<f32>)> {
     let mut r = Reader(bytes);
     if r.u8()? != 0 {
         return None;
     }
-    let rec = (r.u16()?, r.f32()?, r.vec3()?, r.quat()?.normalize(), r.vec3()?);
+    let (id, heading, pos, rot, vel) = (r.u16()?, r.f32()?, r.vec3()?, r.quat()?.normalize(), r.vec3()?);
+    let phase = r.f32()?;
+    let rec = (id, heading, pos, rot, vel, (phase.is_finite() && phase >= 0.0).then_some(phase));
     (rec.2.is_finite() && rec.4.is_finite() && rec.3.is_finite()).then_some(rec)
 }
 
@@ -456,17 +489,18 @@ fn mirror_planes(
         }
         return;
     }
-    for (id, heading, pos, rot, vel) in records {
+    for (id, heading, pos, rot, vel, airport_time) in records {
         heard.insert(id, now);
         match planes.iter_mut().find(|(_, p, _)| p.id == id) {
             Some((_, mut p, mut g)) => {
                 p.heading = heading;
+                p.airport_time = airport_time;
                 p.target = Some((pos, rot));
                 g.vel = vel;
             }
             None => {
                 let e = spawn_plane(&mut commands, &assets, id, pos, heading);
-                commands.entity(e).insert(Transform::from_translation(pos).with_rotation(rot));
+                commands.entity(e).insert((Transform::from_translation(pos).with_rotation(rot), Plane { id, heading, goal: Vec2::ZERO, target: Some((pos, rot)), airport_time }));
             }
         }
     }
@@ -483,14 +517,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn airport_circuit_clears_ground() {
+        let city = crate::city::test_city();
+        for lane in 0..2 {
+            for step in 0..1600 {
+                let t = step as f32 * 0.1;
+                let p = crate::regions::airport_position(lane, t);
+                let dir = crate::regions::airport_position(lane, t + 0.15) - crate::regions::airport_position(lane, t - 0.15);
+                let tf = Transform::from_translation(p).looking_to(dir.normalize_or(Vec3::Z), Vec3::Y);
+                assert!(!crashed(&city, &tf), "lane {lane} hits terrain at {t}: {p}");
+            }
+        }
+    }
+
+    #[test]
     fn plane_record_round_trip() {
-        let p = Plane { id: 7, heading: 1.25, goal: Vec2::ZERO, target: None };
+        let p = Plane { id: 7, heading: 1.25, goal: Vec2::ZERO, target: None, airport_time: Some(42.0) };
         let mut g = Grabbable::new(MASS, 6.5);
         g.vel = Vec3::new(30.0, 1.0, -5.0);
         let tf = Transform::from_xyz(100.0, 168.0, -40.0).looking_to(Vec3::X, Vec3::Y);
         let mut w = Writer::default();
         write_plane(&p, &g, &tf, &mut w);
-        let (id, heading, pos, rot, vel) = read_plane(&w.0).unwrap();
+        let (id, heading, pos, rot, vel, airport_time) = read_plane(&w.0).unwrap();
+        assert_eq!(airport_time, p.airport_time);
         assert_eq!((id, heading, pos, vel), (7, 1.25, tf.translation, g.vel));
         assert!(rot.angle_between(tf.rotation) < 1e-3);
     }
