@@ -41,6 +41,7 @@ mod pedestrians;
 mod sky;
 mod streets;
 mod traffic;
+mod tricks;
 mod wallrun;
 
 // ---------- tuning ----------
@@ -116,6 +117,7 @@ fn main() {
             injury::InjuryPlugin,
             pad::PadPlugin,
             sky::SkyPlugin,
+            tricks::TricksPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -138,7 +140,14 @@ fn main() {
             )
                 .chain(),
         )
-        .add_systems(Update, (tag_pip_limbs, sync_limb_bones).chain())
+        .add_systems(Update, tag_pip_limbs)
+        // After animations write the bones, so a trick can't bring a lost limb back.
+        .add_systems(
+            PostUpdate,
+            sync_limb_bones
+                .after(bevy::app::AnimationSystems)
+                .before(bevy::transform::TransformSystems::Propagate),
+        )
         .add_observer(tint_pip)
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
@@ -1264,10 +1273,15 @@ fn tag_pip_limbs(mut commands: Commands, bones: Query<(Entity, &Name), Added<Nam
 }
 
 /// Hiding a skinned limb doesn't hide its vertices, so the injury code's "hide this limb"
-/// shrinks the bone (and everything below it) to nothing instead.
-fn sync_limb_bones(mut bones: Query<(&Visibility, &mut Transform), (With<injury::Limb>, Changed<Visibility>)>) {
+/// shrinks the bone (and everything below it) to nothing instead. Runs every frame,
+/// after animation, because trick clips key the bones' scale too.
+fn sync_limb_bones(mut bones: Query<(&Visibility, &mut Transform), With<injury::Limb>>) {
     for (vis, mut tf) in &mut bones {
-        tf.scale = if *vis == Visibility::Hidden { Vec3::splat(1e-4) } else { Vec3::ONE };
+        if *vis == Visibility::Hidden {
+            tf.scale = Vec3::splat(1e-4);
+        } else if tf.scale.x < 0.01 {
+            tf.scale = Vec3::ONE;
+        }
     }
 }
 
@@ -1419,7 +1433,8 @@ fn setup_hud(mut commands: Commands, target: Res<SceneTarget>) {
             "Click to capture mouse (Esc releases) | Mouse / arrows: look | LMB hold: grapple | \
              RMB: reel in | WASD: move/pump | Shift: sprint | Space: jump | R: respawn | F11: fullscreen\n\
              Controller: L stick move | R stick look | R2 grapple | L2 reel | X jump | L1/L3 sprint | \
-             Triangle respawn",
+             Triangle respawn\n\
+             Air tricks (in the air, rope off): Q / Square flip | E / Circle roll | F / R1 twister",
         ),
         TextFont {
             font_size: FontSize::Px(14.0),
@@ -1997,6 +2012,7 @@ fn update_hud(
     mayhem: Res<debris::Mayhem>,
     injuries: Single<&injury::Injuries>,
     net: Option<Res<net::Net>>,
+    tricks: Res<tricks::TrickState>,
     diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut crosshair: Single<&mut BackgroundColor, With<Crosshair>>,
     mut text: Single<&mut Text, With<SpeedText>>,
@@ -2021,9 +2037,10 @@ fn update_hud(
         None => "offline".into(),
     };
     let mut hud = format!(
-        "{:>3.0} m/s  |  {}  |  knocked down: {}  |  splattered: {}  |  cars wrecked: {}  |  deaths: {}  |  {}  |  {:.0} fps",
+        "{:>3.0} m/s  |  {}  |  tricks: {}  |  knocked down: {}  |  splattered: {}  |  cars wrecked: {}  |  deaths: {}  |  {}  |  {:.0} fps",
         player.vel.length(),
         state,
+        tricks.count,
         knocked.0,
         mayhem.splattered,
         mayhem.wrecked,
@@ -2033,6 +2050,9 @@ fn update_hud(
     );
     if let Some(status) = injuries.describe() {
         hud = format!("{status}\n{hud}");
+    }
+    if let Some((name, _)) = tricks.banner {
+        hud = format!("*** {name} ***\n{hud}");
     }
     text.0 = hud;
 }

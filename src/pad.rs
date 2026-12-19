@@ -12,6 +12,9 @@
 //!   L1 or L3      sprint
 //!   Triangle      respawn
 //!   Share         toggle fullscreen
+//!   Square        air trick: Lily Pad Flip      (see tricks.rs)
+//!   Circle        air trick: Starfish Roll
+//!   R1            air trick: Tadpole Twister
 
 use bevy::{input::InputSystems, prelude::*, window::PrimaryWindow};
 
@@ -41,6 +44,8 @@ pub struct Pad {
     pub sprint: bool,
     pub respawn: bool,
     pub fullscreen: bool,
+    /// Just pressed: the three air tricks, in tricks::TRICKS order.
+    pub trick: [bool; 3],
 }
 
 /// Radial deadzone, rescaled so movement starts smoothly at the edge of the zone.
@@ -73,6 +78,9 @@ fn read_pads(
         pad.sprint |= g.pressed(GamepadButton::LeftTrigger) || g.pressed(GamepadButton::LeftThumb);
         pad.respawn |= g.just_pressed(GamepadButton::North);
         pad.fullscreen |= g.just_pressed(GamepadButton::Select);
+        pad.trick[0] |= g.just_pressed(GamepadButton::West);
+        pad.trick[1] |= g.just_pressed(GamepadButton::East);
+        pad.trick[2] |= g.just_pressed(GamepadButton::RightTrigger);
     }
     pad.move_dir = pad.move_dir.clamp_length_max(1.0);
     pad.look = pad.look.clamp_length_max(1.0);

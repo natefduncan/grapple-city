@@ -91,6 +91,21 @@ capture is needed.
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
 
+### Air tricks
+
+In the air, with the rope off and not on a wall, pull a trick (one at a time; land
+mid-trick and Pip hurries through the rest):
+
+| Key / button | Trick                                                         |
+|--------------|---------------------------------------------------------------|
+| Q / Square   | Lily Pad Flip: tucked front flip, ends in a ta-da             |
+| E / Circle   | Starfish Roll: splayed-out barrel roll, flutter-kicking       |
+| F / R1       | Tadpole Twister: double pirouette, flapping like a bird       |
+
+The animations are actions on Pip's rig in `art/pip.blend`, one NLA track each, exported
+into `assets/pip.glb` (animation mode "NLA Tracks"). `GRAPPLE_AUTOPILOT_TEST=tricks`
+runs through them and saves screenshots.
+
 Stick dead zone and look speed are `STICK_DEADZONE` in `src/pad.rs` and `PAD_LOOK_SPEED`
 in `src/main.rs`.
 
