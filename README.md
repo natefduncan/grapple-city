@@ -68,11 +68,12 @@ cargo test
 | Arrow keys   | Look around                                                   |
 | Left mouse   | Fire the grappling hook; hold to stay attached                |
 | Right mouse  | Reel the rope in                                              |
-| V or mouse back button | Web zip (see below)                                 |
+| V or mouse back button | Second web (see below); hold to keep it             |
 | W A S D      | Run, steer in the air, pump your swing                        |
 | Shift        | Sprint                                                        |
 | Space        | Jump; wall jump while wall running                            |
 | F or middle mouse | Fire the bazooka (works while swinging)                  |
+| G            | Get into (steal) a car or plane, or get out                   |
 | R            | Respawn                                                       |
 | M            | Mute / unmute                                                 |
 | F11          | Toggle fullscreen                                             |
@@ -89,26 +90,22 @@ capture is needed.
 | Left stick   | Run, steer in the air, pump your swing (analog)               |
 | Right stick  | Look around                                                   |
 | R2           | Fire the grappling hook; hold to stay attached                |
-| L2           | Web zip (see below)                                           |
+| L2           | Second web (see below); hold to keep it                       |
 | Circle       | Reel the rope in                                              |
 | Cross (X)    | Jump; wall jump; let go of the rope in the air                |
 | L1 or L3     | Sprint                                                        |
 | R1           | Fire the bazooka                                              |
+| Square       | Get into (steal) a car or plane, or get out                   |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
 | Options      | Pause menu                                                    |
 
-### Web zip
+### Second web
 
-Pip's second web ability (L2, or V / the mouse's back thumb button). It shoots a strand
-at the crosshair and pulls Pip along it in a straight line at up to 50 m/s, stops just
-short of where it stuck, then flings Pip up and onward. Use it to get onto a roof, cross
-a street in one go, or get out of a bad swing. Pip is shielded from crash injuries while
-zipping. It needs an arm and recharges for a second. It works alongside the grappling
-hook: web a pedestrian, then zip off and drag them along behind you (a rope tied to a
-building pays out instead). Jump to let go early. `GRAPPLE_AUTOPILOT_TEST=zip` (and
-`zipdrag`, which hooks a pedestrian first)
-zips up to a wall and saves a screenshot.
+L2, or V / the mouse's back thumb button, fires a second rope from the other hand. It
+works exactly like the first: hold to stay attached, it swings and reels the same way,
+and it can hook people, cars, planes, birds and rubble. With both out, Pip hangs between
+the two. Let go of the button (or jump in the air) to release it.
 
 ### Pause menu
 
@@ -247,6 +244,59 @@ get shared materials. Each model has its own collision box (`MODELS` in `traffic
 
 The source is `art/cars.blend`. Its `cars.py` text block rebuilds every car; then export
 each collection to `assets/cars/<car>.glb`.
+
+## Around the city
+
+- **Minimap** (top right): streets, buildings and parks, with a dot for you (white), other
+  players (orange), planes (blue), parked planes, and the police (blue cops, a red
+  helicopter).
+- **Respawning** puts you at one of ten street corners around the city, chosen at random.
+- **Parks** have low-poly trees, bushes and grass, made in code (`foliage.rs`).
+- **Particles** (`particles.rs`): dust drifting in the air around you, wind streaks when
+  you're going fast, a ring of dust when you land hard, a puff of web where a hook
+  strikes, and leaves falling from nearby trees.
+- **Juice** (`juice.rs`): the camera shakes with nearby blasts, the view widens with
+  speed, a flash for close explosions, recoil when you fire, and a dip when you land.
+- **Birds** (`birds.rs`): 180 birds in six flocks, flying by the boids rules, steering
+  clear of buildings and the ground. Hook one and it dangles; fly into one and it bursts
+  into feathers. More come in at the edge of the map to keep the numbers up.
+- **Planes** (`planes.rs`): up to two circle above the rooftops and turn back at the edge
+  of the map. You can hook one (it's heavy: mostly it takes you for a ride). A plane
+  that hits a building, the ground or the other one, or takes a rocket, blows up, and
+  another comes in at the edge a few seconds later.
+
+### Stealing cars and planes
+
+Press G (Square on a controller) next to a car, or one of the two planes parked just
+outside the city (east and west), to get in; press it again to get out. Cars: W/S drive
+and brake, A/D steer, Space handbrake. Planes fly where the camera looks: W/S throttle,
+and they need speed to take off. Both webs and the bazooka still work from inside (the
+ropes pull on the vehicle). You can't be hurt inside; if the vehicle is wrecked you're
+thrown out where it was. Other players see you as the vehicle (`vehicles.rs`).
+
+### Police
+
+Crime earns infamy, shown as up to five stars top left: firing rockets, stealing
+vehicles, knocking people down, splattering them and wrecking cars all add to it. Each
+new star sends more cops, who find their way along the streets and fire bazookas once
+they can see you. At five stars a helicopter joins in. Cops can be hooked, run over,
+blown up or knocked flying; the helicopter takes two rockets. Wipe out the whole
+response to escape (the stars clear). Die and they clear too; if the police killed you,
+WASTED fills the screen (`police.rs`). Each player has their own police; others see
+them.
+
+### Rubble and craters
+
+A blast that brings part of a building down breaks it into rubble (`rubble.rs`): real
+pieces that fall, settle, can be hooked and swung, and hurt whatever a fast one hits
+(you, people, cars, planes, cops). A blast near the ground digs a crater out of it
+(`ground.rs`): the ground is columns on a 0.5 m grid in 16 m chunks, and dug regions are
+redrawn with blocky dirt walls. Everything falls into the holes. Craters and the
+rubble's starting push come out the same in every player's game.
+
+Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `steal`, `police` and
+`crater`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
+frame rate up, and what could come next.
 
 ## Sound
 
