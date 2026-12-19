@@ -8,7 +8,8 @@
 //! The city is normally drawn unlit, with its lighting baked into vertex colours (cheap,
 //! see city.rs), and unlit surfaces can't receive shadows. With shadows on, the city's
 //! materials switch to lit, and the sun and ambient light are rebalanced so it looks about
-//! the same as before, except with shadows on it.
+//! the same as before, except with shadows on it. The same goes while SSAO is on (see
+//! graphics.rs), which also only shows on lit surfaces.
 
 use bevy::{
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
@@ -96,7 +97,7 @@ fn apply_shadows(
     mut ambient: ResMut<GlobalAmbientLight>,
     city: Option<Res<CityMaterials>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut applied: Local<Option<ShadowQuality>>,
+    mut applied: Local<Option<(ShadowQuality, bool)>>,
 ) {
     let Some(city) = city else {
         return;
@@ -109,15 +110,17 @@ fn apply_shadows(
         }
     }
     let quality = settings.shadows;
-    if *applied == Some(quality) {
+    // SSAO only shows on lit surfaces, so it needs the city lit too.
+    let lit = quality != ShadowQuality::Off || settings.ssao != ShadowQuality::Off;
+    if *applied == Some((quality, lit)) {
         return;
     }
-    *applied = Some(quality);
+    *applied = Some((quality, lit));
     info!("shadows: {}", quality.name());
 
     let (entity, mut light) = sun.into_inner();
     let params = quality.params();
-    let (sun_lux, ambient_brightness, city_brightness) = if params.is_some() { LIT_LIGHT } else { UNLIT_LIGHT };
+    let (sun_lux, ambient_brightness, city_brightness) = if lit { LIT_LIGHT } else { UNLIT_LIGHT };
     light.illuminance = sun_lux;
     light.shadow_maps_enabled = params.is_some();
     ambient.brightness = ambient_brightness;
@@ -137,7 +140,7 @@ fn apply_shadows(
     }
     for handle in city.all() {
         if let Some(mut m) = materials.get_mut(handle) {
-            m.unlit = params.is_none();
+            m.unlit = !lit;
             m.base_color = Color::linear_rgb(city_brightness, city_brightness, city_brightness);
             m.perceptual_roughness = 1.0;
             m.reflectance = 0.0;
