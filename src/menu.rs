@@ -25,11 +25,12 @@ enum Item {
     Fov,
     Shadows,
     Ssao,
+    Bloom,
     Fullscreen,
     Quit,
 }
 
-const ITEMS: [Item; 9] = [
+const ITEMS: [Item; 10] = [
     Item::Resume,
     Item::MouseSens,
     Item::PadLook,
@@ -37,6 +38,7 @@ const ITEMS: [Item; 9] = [
     Item::Fov,
     Item::Shadows,
     Item::Ssao,
+    Item::Bloom,
     Item::Fullscreen,
     Item::Quit,
 ];
@@ -51,6 +53,7 @@ impl Item {
             Item::Fov => "Field of view",
             Item::Shadows => "Shadows",
             Item::Ssao => "Ambient occlusion (SSAO)",
+            Item::Bloom => "Bloom",
             Item::Fullscreen => "Fullscreen",
             Item::Quit => "Quit game",
         }
@@ -66,6 +69,7 @@ impl Item {
             Item::Fov => format!("{:.0} deg", s.fov),
             Item::Shadows => s.shadows.name().to_string(),
             Item::Ssao => s.ssao.name().to_string(),
+            Item::Bloom => s.bloom.name().to_string(),
             Item::Fullscreen => on_off(fullscreen),
             Item::Resume | Item::Quit => return None,
         })
@@ -355,6 +359,10 @@ fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window) -> Opti
         Item::PadLook => s.pad_look = stepped(s.pad_look, 0.1, 0.1, 3.0),
         Item::InvertY => s.invert_y = !s.invert_y,
         Item::Fov => s.fov = stepped(s.fov, 5.0, 50.0, 110.0),
+        Item::Bloom => {
+            s.bloom = s.bloom.step(if change == 0 { 1 } else { change.signum() }, wrap);
+            s.bloom_saved = true;
+        }
         Item::Ssao => {
             s.ssao = s.ssao.step(if change == 0 { 1 } else { change.signum() }, wrap);
             s.ssao_saved = true;

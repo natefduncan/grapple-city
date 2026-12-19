@@ -410,10 +410,12 @@ fn load_cars(mut commands: Commands, server: Res<AssetServer>, mut materials: Re
         taxi_paint: mat(Color::srgb(0.95, 0.78, 0.10), 0.35, 0.0),
         glass: mat(Color::srgb(0.12, 0.17, 0.22), 0.1, 0.0),
         trim: mat(Color::srgb(0.08, 0.08, 0.09), 0.7, 0.0),
-        light: mat(Color::srgb(1.0, 0.95, 0.8), 0.3, 1.5),
-        tail: mat(Color::srgb(0.8, 0.05, 0.05), 0.3, 1.0),
+        // Glow in nits (Bevy scales emissive by the camera exposure, about 1/1000): bright
+        // enough to bloom.
+        light: mat(Color::srgb(1.0, 0.95, 0.8), 0.3, 4000.0),
+        tail: mat(Color::srgb(0.8, 0.05, 0.05), 0.3, 2500.0),
         rubber: mat(Color::srgb(0.04, 0.04, 0.04), 0.9, 0.0),
-        sign: mat(Color::srgb(1.0, 0.85, 0.2), 0.4, 1.0),
+        sign: mat(Color::srgb(1.0, 0.85, 0.2), 0.4, 2000.0),
     };
     commands.insert_resource(assets);
 }
