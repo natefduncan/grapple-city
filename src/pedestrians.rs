@@ -158,7 +158,7 @@ impl Pedestrian {
 
     /// Sends this pedestrian flying with velocity `vel` after a hit of speed `impact`.
     /// Returns true if they were standing (i.e. this is a new knockdown).
-    fn knock(&mut self, vel: Vec3, impact: f32) -> bool {
+    pub(crate) fn knock(&mut self, vel: Vec3, impact: f32) -> bool {
         let was_up = !matches!(self.state, PedState::Knocked { .. });
         let flat = Vec3::new(vel.x, 0.0, vel.z).normalize_or(Vec3::X);
         self.vel = vel;

@@ -150,7 +150,7 @@ impl WallState {
             self.since_contact = f32::INFINITY;
             return;
         }
-        self.contact = city.boxes.iter().find_map(|&(min, max)| {
+        self.contact = city.boxes_near(pos).find_map(|&(min, max)| {
             let (_, n) = push_sphere_out_of_aabb(pos, PLAYER_RADIUS + PROBE, min, max)?;
             (n.y.abs() < 0.3).then(|| WallContact {
                 normal: Vec3::new(n.x, 0.0, n.z).normalize(),

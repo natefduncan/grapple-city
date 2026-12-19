@@ -71,6 +71,7 @@ cargo test
 | W A S D      | Run, steer in the air, pump your swing                        |
 | Shift        | Sprint                                                        |
 | Space        | Jump; wall jump while wall running                            |
+| F or middle mouse | Fire the bazooka (works while swinging)                  |
 | R            | Respawn                                                       |
 | F11          | Toggle fullscreen                                             |
 
@@ -88,6 +89,7 @@ capture is needed.
 | L2           | Reel the rope in                                              |
 | Cross (X)    | Jump; wall jump; let go of the rope in the air                |
 | L1 or L3     | Sprint                                                        |
+| R1           | Fire the bazooka                                              |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
 
@@ -113,9 +115,17 @@ the project folder; to run the `.exe` on its own, keep an `assets/` folder next 
   (or slammed into walls or the street) three times. Someone new appears elsewhere.
 - **Cars** lose wheels and their cabin when rammed, and break up completely with enough
   damage. A replacement drives in elsewhere a few seconds later.
+- **Bazooka:** rockets fly where the crosshair points and explode on whatever they hit.
+  The blast knocks down or splatters people, wrecks cars, and throws you (and injures
+  you if you're close, so don't fire at a wall you're hugging). You need at least one arm
+  to fire; it reloads in under a second.
+- **Buildings** are smooth boxes until the first rocket hits a block. That block then
+  becomes 0.5 m voxels: each blast blows a ragged hole, and anything no longer connected
+  to the ground (say, a building whose ground floor you've blown out all the way round)
+  breaks into chunks and falls. Collision follows the holes, so you can fly through them.
 
-Tuning constants are at the top of `src/injury.rs`, `src/pedestrians.rs` and
-`src/traffic.rs`.
+Tuning constants are at the top of `src/injury.rs`, `src/pedestrians.rs`,
+`src/traffic.rs` and `src/weapons.rs`; the voxel size is `VOXEL` in `src/voxels.rs`.
 
 ## Multiplayer (LAN)
 
@@ -128,6 +138,8 @@ is an equal peer.
 - If players can't see each other (some networks block broadcasts), list the other
   computers explicitly: `GRAPPLE_PEERS=192.168.1.20,other-pc`.
 - `GRAPPLE_OFFLINE=1` turns networking off.
+- Rockets and explosions are shared, so everyone sees the same holes. Someone who joins
+  later sees the buildings undamaged, though.
 - Running the game inside WSL2 can't reach other computers, because WSL2 is behind its own
   NAT. Use `run-windows.sh` instead.
 

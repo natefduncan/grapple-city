@@ -43,6 +43,14 @@ pub struct Debris {
     resting: bool,
 }
 
+impl Debris {
+    /// Gives a piece a push, waking it if it had settled.
+    pub fn kick(&mut self, dv: Vec3) {
+        self.vel += dv;
+        self.resting = false;
+    }
+}
+
 /// Shared meshes and materials for small chunks.
 #[derive(Resource)]
 pub struct DebrisAssets {
