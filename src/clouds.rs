@@ -20,7 +20,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::settings::Settings;
 
-const CLOUD_COUNT: usize = 34;
+const CLOUD_COUNT: usize = 51;
 /// Clouds spread over this far from the middle of the city (it's about 320 m to an edge).
 const SPREAD: f32 = 560.0;
 /// Heights of cloud bases: above the tallest towers (about 150 m).

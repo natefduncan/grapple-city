@@ -253,6 +253,7 @@ fn respawn(
     keys: Res<ButtonInput<KeyCode>>,
     pad: Res<crate::pad::Pad>,
     mut grapple: ResMut<Grapple>,
+    mut grapple2: ResMut<crate::web2::Grapple2>,
     mut rig: ResMut<CamRig>,
     player: Single<(&mut Injuries, &mut Player, &mut Transform)>,
     body: Single<Entity, With<PlayerBody>>,
@@ -276,6 +277,7 @@ fn respawn(
     tf.translation = SPAWN + Vec3::Y * PLAYER_RADIUS;
     p.vel = Vec3::ZERO;
     *grapple = Grapple::Idle;
+    grapple2.0 = Grapple::Idle;
     *rig = CamRig::default();
     *inj = Injuries {
         shield: SPAWN_SHIELD,

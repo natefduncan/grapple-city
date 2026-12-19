@@ -7,7 +7,7 @@
 //!   F11          toggle fullscreen
 //!   Left mouse   fire the grappling hook at the crosshair; hold to stay attached, release to let go
 //!   Right mouse  reel the rope in while attached
-//!   V / mouse back button  web zip: get pulled fast to the crosshair (see zip.rs)
+//!   V / mouse back button  second web, the same as the first; hold to keep it (see web2.rs)
 //!   W A S D      run on the ground, steer in the air, pump your swing while attached
 //!   Shift        sprint on the ground
 //!   Space        jump; on a wall, wall jump
@@ -54,7 +54,8 @@ mod tricks;
 mod voices;
 mod voxels;
 mod wallrun;
-mod zip;
+mod web2;
+mod juice;
 mod tow;
 mod weapons;
 mod wire;
@@ -146,7 +147,8 @@ fn main() {
             settings::SettingsPlugin,
             menu::MenuPlugin,
             shadows::ShadowsPlugin,
-            zip::ZipPlugin,
+            web2::Web2Plugin,
+            juice::JuicePlugin,
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,
@@ -593,9 +595,12 @@ struct PlayerBody;
 #[derive(Component)]
 struct Rope;
 
-/// The web zip's strand (see zip.rs), drawn alongside the grappling rope.
+/// The second web's rope and hook (see web2.rs).
 #[derive(Component)]
 struct ZipStrand;
+
+#[derive(Component)]
+struct Hook2;
 
 #[derive(Component)]
 struct Hook;
@@ -612,8 +617,8 @@ struct SpeedText;
 struct HelpText;
 
 const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-     RMB: reel in | V / mouse back: web zip | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | M: mute | F11: fullscreen\n\
-     Controller: L stick move | R stick look | R2 grapple | L2 web zip | Circle reel | X jump | L1/L3 sprint | \
+     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | M: mute | F11: fullscreen\n\
+     Controller: L stick move | R stick look | R2 grapple | L2 second web | Circle reel | X jump | L1/L3 sprint | \
      R1 bazooka | Triangle respawn | Options menu\n\
      Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";
 const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
@@ -734,6 +739,13 @@ fn setup_player(
     ));
     commands.spawn((
         Hook,
+        Mesh3d(parts.hook.clone()),
+        MeshMaterial3d(parts.dark.clone()),
+        Transform::default(),
+        Visibility::Hidden,
+    ));
+    commands.spawn((
+        Hook2,
         Mesh3d(parts.hook.clone()),
         MeshMaterial3d(parts.dark.clone()),
         Transform::default(),
@@ -1205,6 +1217,7 @@ fn aim(
     player: Single<&Transform, With<Player>>,
     cars: Query<(Entity, &Transform), With<traffic::Car>>,
     peds: Query<(Entity, &Transform), With<pedestrians::Pedestrian>>,
+    props: Query<(Entity, &Transform, &tow::Grabbable)>,
     mut aim: ResMut<Aim>,
 ) {
     let origin = camera.translation;
@@ -1214,7 +1227,7 @@ fn aim(
     // People and cars in front of the wall take the hook instead. Not ones right by the
     // camera (between it and you), though.
     let near = origin.distance(player.translation);
-    let body = tow::raycast_bodies(origin, dir, wall.unwrap_or(reach), &cars, &peds).filter(|(t, _)| *t > near);
+    let body = tow::raycast_bodies(origin, dir, wall.unwrap_or(reach), &cars, &peds, &props).filter(|(t, _)| *t > near);
     let (t, body) = match (wall, body) {
         (_, Some((t, b))) => (Some(t), Some(b)),
         (w, None) => (w, None),
@@ -1276,6 +1289,7 @@ fn simulate(
     rig: Res<CamRig>,
     mut debug: ResMut<DebugInput>,
     mut grapple: ResMut<Grapple>,
+    mut grapple2: ResMut<web2::Grapple2>,
     mut impacts: ResMut<injury::Impacts>,
     mut car_hits: ResMut<traffic::CarHits>,
     player: Single<(&mut Player, &mut Transform, &injury::Injuries)>,
@@ -1320,7 +1334,10 @@ fn simulate(
                 p.grounded = false;
                 sound::play(&mut commands, sound::Sfx::Jump, None, 0.35);
             }
-        } else if matches!(*grapple, Grapple::Idle) && p.wall.try_jump(&mut p.vel, input) {
+        } else if matches!(*grapple, Grapple::Idle)
+            && matches!(grapple2.0, Grapple::Idle)
+            && p.wall.try_jump(&mut p.vel, input)
+        {
             sound::play(&mut commands, sound::Sfx::Jump, None, 0.45);
         }
     }
@@ -1330,122 +1347,47 @@ fn simulate(
 
     for _ in 0..steps {
         let mut pos = tf.translation;
+        // Both webs work the same way (see web2.rs for the second).
+        let mut ropes = [&mut *grapple, &mut grapple2.0];
 
-        // Hook flight
-        if let Grapple::Flying { pos: hook, target, mut body } = *grapple {
-            let to = target - hook;
-            let step = HOOK_SPEED * dt;
-            if to.length() <= step {
-                let length = pos.distance(target);
-                let dir = (target - pos).normalize_or_zero();
-                match &mut body {
-                    // Hooking someone yanks them off their feet, towards you.
-                    Some(h) if h.body.kind == tow::Kind::Person => {
-                        let yank = -dir * PERSON_YANK + Vec3::Y * 6.0;
-                        h.vel += yank;
-                        h.tug += yank;
-                    }
-                    Some(_) => {}
-                    None if p.grounded => {
-                        // Yank: launch off the street towards the anchor.
-                        p.vel += dir * GROUND_YANK;
-                        p.vel.y = p.vel.y.max(8.0);
-                        p.grounded = false;
-                    }
-                    None => {}
-                }
-                *grapple = Grapple::Attached { anchor: target, length, body };
-            } else {
-                *grapple = Grapple::Flying {
-                    pos: hook + to.normalize() * step,
-                    target,
-                    body,
-                };
-            }
+        for g in ropes.iter_mut() {
+            hook_flight(g, pos, p, dt);
         }
 
         // Forces
-        let attached = matches!(*grapple, Grapple::Attached { .. });
-        if attached {
+        let attached = ropes.iter().filter(|g| matches!(***g, Grapple::Attached { .. })).count();
+        if attached > 0 {
             p.wall.clear_block();
         }
-        let gravity_scale = p.wall.update(&mut p.vel, input, dt, !p.grounded, attached);
+        let gravity_scale = p.wall.update(&mut p.vel, input, dt, !p.grounded, attached > 0);
         p.vel.y -= GRAVITY * gravity_scale * dt;
-        let mut pull_speed = 0.0;
-        match *grapple {
-            Grapple::Attached { ref mut anchor, ref mut length, ref body } => {
-                // Whoever the hook is in keeps moving.
-                if let Some(h) = body {
-                    *anchor += h.vel * dt;
-                }
-                let rope_dir = (*anchor - pos).normalize_or_zero();
-                // Pump: push perpendicular to the rope.
-                let pump = input - rope_dir * input.dot(rope_dir);
-                p.vel += pump * SWING_PUMP * dt;
-                // Rope too long to swing (the bottom of the arc would be below the street)?
-                // Take up the slack automatically so you always swing clear of the ground.
-                // (Not on a rope to a person or car: that's for dragging them about.)
-                let max_len = (anchor.y - GROUND_CLEARANCE).max(MIN_ROPE);
-                pull_speed = if body.is_none() && *length > max_len {
-                    AUTO_REEL_SPEED
-                } else if reeling {
-                    REEL_SPEED
-                } else {
-                    0.0
-                };
-                *length = (*length - pull_speed * dt).max(MIN_ROPE);
+        let mut pull = [0.0; 2];
+        if attached > 0 {
+            for (g, pull) in ropes.iter_mut().zip(pull.iter_mut()) {
+                *pull = rope_forces(g, pos, input / attached as f32, reeling, p, dt);
             }
-            _ if p.grounded => {
-                let speed = if keys.pressed(KeyCode::ShiftLeft) || pad.sprint {
-                    SPRINT_SPEED
-                } else {
-                    RUN_SPEED
-                } * inj.run_factor();
-                let target = input * speed + Vec3::new(p.ground_vel.x, 0.0, p.ground_vel.z);
-                let horiz = Vec3::new(p.vel.x, 0.0, p.vel.z);
-                let new = horiz.lerp(target, (12.0 * dt).min(1.0));
-                p.vel.x = new.x;
-                p.vel.z = new.z;
-            }
-            _ if p.wall.running_on().is_some() => {} // steering is handled by the wall run
-            _ => {
-                p.vel += input * AIR_CONTROL * dt;
-            }
+        } else if p.grounded {
+            let speed = if keys.pressed(KeyCode::ShiftLeft) || pad.sprint {
+                SPRINT_SPEED
+            } else {
+                RUN_SPEED
+            } * inj.run_factor();
+            let target = input * speed + Vec3::new(p.ground_vel.x, 0.0, p.ground_vel.z);
+            let horiz = Vec3::new(p.vel.x, 0.0, p.vel.z);
+            let new = horiz.lerp(target, (12.0 * dt).min(1.0));
+            p.vel.x = new.x;
+            p.vel.z = new.z;
+        } else if p.wall.running_on().is_none() {
+            // (Steering on a wall is handled by the wall run.)
+            p.vel += input * AIR_CONTROL * dt;
         }
         p.vel *= 1.0 - AIR_DRAG * dt;
         p.vel = p.vel.clamp_length_max(MAX_SPEED);
 
         pos += p.vel * dt;
 
-        // Rope constraint: an inextensible rope only pulls, never pushes. Tied to a
-        // building it moves only you; tied to a person or a car it moves both ends, the
-        // lighter more (see tow.rs).
-        if let Grapple::Attached { ref mut anchor, length, ref mut body } = *grapple {
-            let d = pos - *anchor;
-            let dist = d.length();
-            if dist > length {
-                let n = d / dist;
-                let share = body.map_or(1.0, |h| h.share);
-                let excess = dist - length;
-                pos -= n * excess * share;
-                let dx = n * excess * (1.0 - share);
-                *anchor += dx;
-                // The relative speed along the rope to take out (it's stretching) or put in
-                // (a taut rope being reeled pulls the ends together at least at reel speed).
-                let other_vel = body.map_or(Vec3::ZERO, |h| h.vel);
-                let outward = (p.vel - other_vel).dot(n);
-                let mut fix = outward.max(0.0);
-                if pull_speed > 0.0 && length > MIN_ROPE {
-                    fix = fix.max(outward + pull_speed);
-                }
-                p.vel -= n * fix * share;
-                if let Some(h) = body.as_mut() {
-                    let dv = n * fix * (1.0 - share);
-                    h.vel += dv;
-                    h.tug += dv;
-                    h.pull += dx;
-                }
-            }
+        for (g, pull) in ropes.iter_mut().zip(pull) {
+            rope_constraint(g, &mut pos, p, pull);
         }
 
         // Collisions: sphere vs. buildings, cars and ground.
@@ -1500,6 +1442,101 @@ fn simulate(
     }
 }
 
+/// Moves a hook in flight along, and attaches it when it gets there.
+fn hook_flight(grapple: &mut Grapple, pos: Vec3, p: &mut Player, dt: f32) {
+    let Grapple::Flying { pos: hook, target, mut body } = *grapple else {
+        return;
+    };
+    let to = target - hook;
+    let step = HOOK_SPEED * dt;
+    if to.length() > step {
+        *grapple = Grapple::Flying { pos: hook + to.normalize() * step, target, body };
+        return;
+    }
+    let length = pos.distance(target);
+    let dir = (target - pos).normalize_or_zero();
+    match &mut body {
+        // Hooking someone yanks them off their feet, towards you.
+        Some(h) if h.body.kind == tow::Kind::Person => {
+            let yank = -dir * PERSON_YANK + Vec3::Y * 6.0;
+            h.vel += yank;
+            h.tug += yank;
+        }
+        Some(_) => {}
+        None if p.grounded => {
+            // Yank: launch off the street towards the anchor.
+            p.vel += dir * GROUND_YANK;
+            p.vel.y = p.vel.y.max(8.0);
+            p.grounded = false;
+        }
+        None => {}
+    }
+    *grapple = Grapple::Attached { anchor: target, length, body };
+}
+
+/// Pumping and reeling on an attached rope. Returns how fast it's being reeled in.
+fn rope_forces(grapple: &mut Grapple, pos: Vec3, input: Vec3, reeling: bool, p: &mut Player, dt: f32) -> f32 {
+    let Grapple::Attached { ref mut anchor, ref mut length, ref body } = *grapple else {
+        return 0.0;
+    };
+    // Whoever the hook is in keeps moving.
+    if let Some(h) = body {
+        *anchor += h.vel * dt;
+    }
+    let rope_dir = (*anchor - pos).normalize_or_zero();
+    // Pump: push perpendicular to the rope.
+    let pump = input - rope_dir * input.dot(rope_dir);
+    p.vel += pump * SWING_PUMP * dt;
+    // Rope too long to swing (the bottom of the arc would be below the street)?
+    // Take up the slack automatically so you always swing clear of the ground.
+    // (Not on a rope to a person or car: that's for dragging them about.)
+    let max_len = (anchor.y - GROUND_CLEARANCE).max(MIN_ROPE);
+    let pull_speed = if body.is_none() && *length > max_len {
+        AUTO_REEL_SPEED
+    } else if reeling {
+        REEL_SPEED
+    } else {
+        0.0
+    };
+    *length = (*length - pull_speed * dt).max(MIN_ROPE);
+    pull_speed
+}
+
+/// Rope constraint: an inextensible rope only pulls, never pushes. Tied to a building it
+/// moves only you; tied to a person or a car it moves both ends, the lighter more (see
+/// tow.rs).
+fn rope_constraint(grapple: &mut Grapple, pos: &mut Vec3, p: &mut Player, pull_speed: f32) {
+    let Grapple::Attached { ref mut anchor, length, ref mut body } = *grapple else {
+        return;
+    };
+    let d = *pos - *anchor;
+    let dist = d.length();
+    if dist <= length {
+        return;
+    }
+    let n = d / dist;
+    let share = body.map_or(1.0, |h| h.share);
+    let excess = dist - length;
+    *pos -= n * excess * share;
+    let dx = n * excess * (1.0 - share);
+    *anchor += dx;
+    // The relative speed along the rope to take out (it's stretching) or put in (a taut
+    // rope being reeled pulls the ends together at least at reel speed).
+    let other_vel = body.map_or(Vec3::ZERO, |h| h.vel);
+    let outward = (p.vel - other_vel).dot(n);
+    let mut fix = outward.max(0.0);
+    if pull_speed > 0.0 && length > MIN_ROPE {
+        fix = fix.max(outward + pull_speed);
+    }
+    p.vel -= n * fix * share;
+    if let Some(h) = body.as_mut() {
+        let dv = n * fix * (1.0 - share);
+        h.vel += dv;
+        h.tug += dv;
+        h.pull += dx;
+    }
+}
+
 fn update_camera(
     time: Res<Time>,
     city: Res<City>,
@@ -1507,6 +1544,7 @@ fn update_camera(
     player: Single<(&Transform, &Player), Without<Camera3d>>,
     camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
     shake: Res<weapons::Shake>,
+    juice: Res<juice::Juice>,
     settings: Res<settings::Settings>,
 ) {
     let (ptf, p) = *player;
@@ -1526,7 +1564,7 @@ fn update_camera(
         .unwrap_or(0.0);
     rig.roll += (want_roll - rig.roll) * (6.0 * dt).min(1.0);
     let rot = Quat::from_euler(EulerRot::YXZ, rig.yaw, rig.pitch, rig.roll);
-    let pivot = ptf.translation + Vec3::Y * 1.2;
+    let pivot = ptf.translation + Vec3::Y * (1.2 + juice.dip);
     let back = rot * Vec3::Z;
     // Pull the camera in front of any building between it and the player.
     let dist = raycast(&city, pivot, back, rig.distance)
@@ -1540,11 +1578,11 @@ fn update_camera(
     let t = time.elapsed_secs() * 40.0;
     cam_pos += Vec3::new(t.sin(), (t * 1.3).cos(), (t * 0.7).sin()) * jolt * 0.5;
     ctf.translation = cam_pos;
-    ctf.rotation = rot * Quat::from_rotation_z((t * 0.9).sin() * jolt * 0.03);
+    ctf.rotation = rot * Quat::from_rotation_x(juice.kick) * Quat::from_rotation_z((t * 0.9).sin() * jolt * 0.03);
 
     // Widen the field of view with speed for a sense of velocity.
     if let Projection::Perspective(ref mut persp) = *proj {
-        let want_fov = (settings.fov + 20.0 * (speed / MAX_SPEED)).to_radians();
+        let want_fov = (settings.fov + 30.0 * (speed / MAX_SPEED).powf(1.3)).to_radians();
         persp.fov += (want_fov - persp.fov) * (4.0 * dt).min(1.0);
     }
 }
@@ -1552,7 +1590,7 @@ fn update_camera(
 fn update_visuals(
     time: Res<Time>,
     grapple: Res<Grapple>,
-    zip: Res<zip::WebZip>,
+    grapple2: Res<web2::Grapple2>,
     rig: Res<CamRig>,
     player: Single<(&Transform, &Player)>,
     mut body: Single<&mut Transform, (With<PlayerBody>, Without<Player>)>,
@@ -1568,6 +1606,10 @@ fn update_visuals(
         (&mut Transform, &mut Visibility),
         (With<Hook>, Without<Rope>, Without<ZipStrand>, Without<Player>, Without<PlayerBody>),
     >,
+    mut hook2: Single<
+        (&mut Transform, &mut Visibility),
+        (With<Hook2>, Without<Hook>, Without<Rope>, Without<ZipStrand>, Without<Player>, Without<PlayerBody>),
+    >,
     avatar: Query<&anim::PipAvatar>,
     body_children: Single<&Children, With<PlayerBody>>,
 ) {
@@ -1575,8 +1617,14 @@ fn update_visuals(
 
     // Body orientation: lean along the rope while swinging, face the motion otherwise.
     let up = match *grapple {
-        _ if zip.target.is_some() => (zip.target.unwrap() - ptf.translation).normalize_or(Vec3::Y),
-        Grapple::Attached { anchor, .. } => (anchor - ptf.translation).normalize_or(Vec3::Y),
+        Grapple::Attached { anchor, .. } => match grapple2.0 {
+            // Hanging from two ropes: lean towards the point between them.
+            Grapple::Attached { anchor: a2, .. } => ((anchor + a2) * 0.5 - ptf.translation).normalize_or(Vec3::Y),
+            _ => (anchor - ptf.translation).normalize_or(Vec3::Y),
+        },
+        _ if matches!(grapple2.0, Grapple::Attached { .. }) => {
+            (web2::hook_end(&grapple2.0).unwrap() - ptf.translation).normalize_or(Vec3::Y)
+        }
         // Lean away from the wall, feet towards it.
         _ => match p.wall.running_on() {
             Some(n) => (Vec3::Y + n * 0.6).normalize(),
@@ -1595,8 +1643,8 @@ fn update_visuals(
     let t = (10.0 * time.delta_secs()).min(1.0);
     body.rotation = body.rotation.slerp(target, t);
 
-    // The grappling rope and hook come out of Pip's (animated) right hand. The zip strand
-    // does too when it's the only web out; alongside the rope, it comes from the left.
+    // The grappling rope and hook come out of Pip's (animated) right hand. The second web
+    // does too when it's the only one out; alongside the first, it comes from the left.
     let pip = body_children.iter().find_map(|c| avatar.get(c).ok());
     let body_world = ptf.mul_transform(**body);
     let right_hand = pip_hand(&body_world, pip);
@@ -1614,7 +1662,9 @@ fn update_visuals(
         *rope.1 = Visibility::Hidden;
         *hook.1 = Visibility::Hidden;
     }
-    if let Some(end) = zip.target {
+    if let Some(end) = web2::hook_end(&grapple2.0) {
+        *hook2.1 = Visibility::Visible;
+        hook2.0.translation = end;
         let hand = if hook_pos.is_none() {
             right_hand
         } else {
@@ -1626,13 +1676,14 @@ fn update_visuals(
         *strand.0 = rope_transform(hand, end);
     } else {
         *strand.1 = Visibility::Hidden;
+        *hook2.1 = Visibility::Hidden;
     }
 }
 
 fn update_hud(
     aim: Res<Aim>,
     grapple: Res<Grapple>,
-    zip: Res<zip::WebZip>,
+    grapple2: Res<web2::Grapple2>,
     player: Single<&Player>,
     knocked: Res<pedestrians::KnockCount>,
     mayhem: Res<debris::Mayhem>,
@@ -1650,17 +1701,15 @@ fn update_hud(
         Color::srgba(1.0, 1.0, 1.0, 0.5)
     };
     let state = match *grapple {
-        Grapple::Idle if zip.active() => "zipping",
         Grapple::Idle if player.wall.running_on().is_some() => "wall running",
         Grapple::Idle => "free",
         Grapple::Flying { .. } => "hook out",
         Grapple::Attached { body: Some(h), .. } => h.label(),
         Grapple::Attached { .. } => "swinging",
     };
-    let state = if zip.active() && !matches!(*grapple, Grapple::Idle) {
-        format!("zipping + {state}")
-    } else {
-        state.to_string()
+    let state = match grapple2.0 {
+        Grapple::Idle => state.to_string(),
+        _ => format!("{state} + second web"),
     };
     let fps = diagnostics
         .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FPS)

@@ -31,9 +31,9 @@ const ROCKET_SPEED: f32 = 110.0;
 const ROCKET_LIFE: f32 = 5.0;
 const RELOAD: f32 = 0.8;
 /// People, cars and players within this distance are thrown and hurt.
-pub const BLAST_RADIUS: f32 = 7.0;
+pub const BLAST_RADIUS: f32 = 14.0;
 /// Buildings lose roughly this much around the blast.
-pub const CARVE_RADIUS: f32 = 3.5;
+pub const CARVE_RADIUS: f32 = 7.0;
 /// Equivalent crash speed (m/s, see injury.rs) at the centre of a blast, falling off to
 /// nothing at BLAST_RADIUS. Close enough kills you; a bit further costs a limb.
 const BLAST_HIT: f32 = 65.0;
@@ -197,6 +197,8 @@ fn fire(
     fx: Res<FxAssets>,
     mut launcher: ResMut<Launcher>,
     mut outbox: ResMut<Outbox>,
+    mut juice: ResMut<crate::juice::Juice>,
+    mut shake: ResMut<Shake>,
     camera: Single<&Transform, With<Camera3d>>,
     player: Single<(&Transform, &Injuries), With<Player>>,
 ) {
@@ -210,6 +212,9 @@ fn fire(
         return;
     }
     let (from, dir) = aim_shot(&city, &camera, ptf.translation);
+    // Recoil.
+    juice.kick += 0.05;
+    shake.0 = shake.0.max(0.25);
     launch(&mut commands, &fx, &mut launcher, &mut outbox, from, dir);
 }
 
@@ -331,7 +336,8 @@ fn explode(
     mut stats: ResMut<BlastStats>,
     mut city: ResMut<City>,
     mut grapple: ResMut<Grapple>,
-    (mut impacts, mut car_hits, mut knocked, mut shake): (ResMut<Impacts>, ResMut<CarHits>, ResMut<KnockCount>, ResMut<Shake>),
+    mut grapple2: ResMut<crate::web2::Grapple2>,
+    (mut impacts, mut car_hits, mut knocked, mut shake, mut juice): (ResMut<Impacts>, ResMut<CarHits>, ResMut<KnockCount>, ResMut<Shake>, ResMut<crate::juice::Juice>),
     (cars, fx, debris_assets): (Res<CarColliders>, Res<FxAssets>, Res<DebrisAssets>),
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut rubble: Local<HashMap<[u8; 3], Handle<StandardMaterial>>>,
@@ -356,17 +362,18 @@ fn explode(
         let away = |p: Vec3| (p - at).normalize_or(Vec3::Y);
 
         // Fireball and smoke.
-        spawn_fx(&mut commands, &fx.ball, &fx.fire, at, Fx { age: 0.0, life: 0.45, size: 3.2, peak: 0.25, drift: Vec3::ZERO });
-        for _ in 0..7 {
-            let off = Vec3::new(rng.random_range(-1.5..1.5), rng.random_range(-0.5..1.5), rng.random_range(-1.5..1.5));
+        spawn_fx(&mut commands, &fx.ball, &fx.fire, at, Fx { age: 0.0, life: 0.5, size: 6.4, peak: 0.25, drift: Vec3::ZERO });
+        for _ in 0..12 {
+            let off = Vec3::new(rng.random_range(-3.0..3.0), rng.random_range(-1.0..3.0), rng.random_range(-3.0..3.0));
             let drift = off * 0.6 + Vec3::Y * rng.random_range(1.0..3.0);
             let mat = if rng.random_bool(0.5) { &fx.smoke } else { &fx.dark_smoke };
-            let size = rng.random_range(1.2..2.4);
+            let size = rng.random_range(2.4..4.8);
             spawn_fx(&mut commands, &fx.ball, mat, at + off, Fx { age: 0.0, life: rng.random_range(1.2..2.2), size, peak: 0.2, drift });
         }
         sound::play(&mut commands, Sfx::Explosion, Some(at), 1.0);
         let cam_d = camera.translation.distance(at);
-        shake.0 = shake.0.max((1.0 - cam_d / 90.0).clamp(0.0, 1.0));
+        shake.0 = shake.0.max((1.0 - cam_d / 160.0).clamp(0.0, 1.0));
+        juice.flash = juice.flash.max((1.0 - cam_d / 45.0).clamp(0.0, 1.0));
 
         // Buildings.
         let damage = city.blast(at, CARVE_RADIUS);
@@ -386,16 +393,10 @@ fn explode(
             debris::spawn_piece(&mut commands, fx.cube.clone(), m, tf, vel, size * 0.5, &mut rng);
         }
 
-        // A hook in something that's gone comes loose.
-        let hooked = match *grapple {
-            // (A hook in a person or a car comes loose when they're destroyed: tow.rs.)
-            Grapple::Attached { anchor, body: None, .. } => Some(anchor),
-            Grapple::Flying { target, body: None, .. } => Some(target),
-            _ => None,
-        };
-        if hooked.is_some_and(|h| !city.solid_near(h, 0.3)) {
-            *grapple = Grapple::Idle;
-        }
+        // A hook in something that's gone comes loose. (A hook in a person or a car comes
+        // loose when they're destroyed: tow.rs.)
+        loosen(&mut grapple, &city);
+        loosen(&mut grapple2.0, &city);
 
         // You.
         let d = ptf.translation.distance(at);
@@ -573,7 +574,12 @@ fn debug_bazooka(
 
 /// Applies damage other players' games have and ours doesn't (see net.rs): quietly, with
 /// no explosion, as it happened a while ago. A few a frame.
-fn replay_damage(mut city: ResMut<City>, mut inbox: ResMut<DamageInbox>, mut grapple: ResMut<Grapple>) {
+fn replay_damage(
+    mut city: ResMut<City>,
+    mut inbox: ResMut<DamageInbox>,
+    mut grapple: ResMut<Grapple>,
+    mut grapple2: ResMut<crate::web2::Grapple2>,
+) {
     if inbox.0.is_empty() {
         return;
     }
@@ -591,13 +597,19 @@ fn replay_damage(mut city: ResMut<City>, mut inbox: ResMut<DamageInbox>, mut gra
         done += 1;
     }
     if applied {
-        let hooked = match *grapple {
-            Grapple::Attached { anchor, body: None, .. } => Some(anchor),
-            Grapple::Flying { target, body: None, .. } => Some(target),
-            _ => None,
-        };
-        if hooked.is_some_and(|h| !city.solid_near(h, 0.3)) {
-            *grapple = Grapple::Idle;
-        }
+        loosen(&mut grapple, &city);
+        loosen(&mut grapple2.0, &city);
+    }
+}
+
+/// Lets go of a hook that was in a piece of building that's no longer there.
+fn loosen(grapple: &mut Grapple, city: &City) {
+    let hooked = match *grapple {
+        Grapple::Attached { anchor, body: None, .. } => Some(anchor),
+        Grapple::Flying { target, body: None, .. } => Some(target),
+        _ => None,
+    };
+    if hooked.is_some_and(|h| !city.solid_near(h, 0.3)) {
+        *grapple = Grapple::Idle;
     }
 }

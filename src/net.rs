@@ -63,7 +63,7 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 /// What follows the version byte: a player's state, or a batch of the host's cars and
 /// pedestrians.
 const KIND_PLAYER: u8 = 0;
@@ -223,6 +223,8 @@ pub struct RemotePlayer {
     net_vel: Vec3,
     net_rot: Quat,
     hook: Option<Vec3>,
+    /// Their second web (see web2.rs).
+    hook2: Option<Vec3>,
     /// Injuries::to_bits as last received, and as currently shown on the avatar.
     injury: u8,
     shown_injury: u8,
@@ -232,6 +234,8 @@ pub struct RemotePlayer {
     body: Entity,
     rope: Entity,
     hook_entity: Entity,
+    rope2: Entity,
+    hook2_entity: Entity,
 }
 
 impl RemotePlayer {
@@ -253,6 +257,7 @@ impl RemotePlayer {
         self.net_vel = s.vel;
         self.net_rot = s.rot;
         self.hook = s.hook;
+        self.hook2 = s.hook2;
         self.injury = s.injury;
         self.received = now;
     }
@@ -264,6 +269,7 @@ struct State {
     vel: Vec3,
     rot: Quat,
     hook: Option<Vec3>,
+    hook2: Option<Vec3>,
     /// Injuries::to_bits.
     injury: u8,
     /// Recent events, numbered.
@@ -342,6 +348,8 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
         }
         None => w.u8(0),
     }
+    w.u8(s.hook2.is_some() as u8);
+    w.vec3(s.hook2.unwrap_or(Vec3::ZERO));
     w.0
 }
 
@@ -392,7 +400,9 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         0 => None,
         k => Some((if k == 1 { Kind::Car } else { Kind::Person }, r.u16()?, r.vec3()?, r.vec3()?, r.vec3()?)),
     };
-    let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite();
+    let has_hook2 = r.u8()? != 0;
+    let hook2 = r.vec3()?;
+    let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite() && hook2.is_finite();
     if !finite || rot.length_squared() < 0.5 {
         return None;
     }
@@ -401,6 +411,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         vel,
         rot: rot.normalize(),
         hook: has_hook.then_some(hook),
+        hook2: has_hook2.then_some(hook2),
         injury,
         events,
         damage_digest,
@@ -500,6 +511,7 @@ fn send(
     mut net: ResMut<Net>,
     mut outbox: ResMut<Outbox>,
     grapple: Res<Grapple>,
+    grapple2: Res<crate::web2::Grapple2>,
     city: Res<crate::city::City>,
     shared: Res<Shared>,
     mut tow: ResMut<TowOut>,
@@ -548,6 +560,7 @@ fn send(
             vel: p.vel,
             rot: body.rotation,
             hook,
+            hook2: crate::web2::hook_end(&grapple2.0),
             injury: inj.to_bits(),
             events: net.history.iter().map(|&(n, _, ev)| (n, ev)).collect(),
             damage_digest: log.digest(),
@@ -786,6 +799,8 @@ fn receive(
             if let Ok(r) = remotes.get(peer.entity) {
                 commands.entity(r.rope).despawn();
                 commands.entity(r.hook_entity).despawn();
+                commands.entity(r.rope2).despawn();
+                commands.entity(r.hook2_entity).despawn();
             }
             commands.entity(peer.entity).despawn();
         }
@@ -809,6 +824,12 @@ fn spawn_remote(
     let hook_entity = commands
         .spawn((Mesh3d(parts.hook.clone()), MeshMaterial3d(parts.dark.clone()), Transform::default(), Visibility::Hidden))
         .id();
+    let rope2 = commands
+        .spawn((Mesh3d(parts.rope.clone()), MeshMaterial3d(parts.rope_mat.clone()), Transform::default(), Visibility::Hidden))
+        .id();
+    let hook2_entity = commands
+        .spawn((Mesh3d(parts.hook.clone()), MeshMaterial3d(parts.dark.clone()), Transform::default(), Visibility::Hidden))
+        .id();
     let mut root = commands.spawn((Transform::from_translation(s.pos), Visibility::default()));
     let mut body = Entity::PLACEHOLDER;
     root.with_children(|p| {
@@ -821,6 +842,7 @@ fn spawn_remote(
         net_vel: s.vel,
         net_rot: s.rot,
         hook: s.hook,
+        hook2: s.hook2,
         injury: s.injury,
         shown_injury: 0,
         received: now,
@@ -828,6 +850,8 @@ fn spawn_remote(
         body,
         rope,
         hook_entity,
+        rope2,
+        hook2_entity,
     });
     root.id()
 }
@@ -1046,6 +1070,24 @@ fn animate_remotes(
         }
         if let Ok((mut hook_tf, mut vis)) = parts.get_mut(r.hook_entity) {
             match r.hook {
+                Some(end) => {
+                    hook_tf.translation = end;
+                    *vis = Visibility::Visible;
+                }
+                None => *vis = Visibility::Hidden,
+            }
+        }
+        if let Ok((mut rope_tf, mut vis)) = parts.get_mut(r.rope2) {
+            match r.hook2 {
+                Some(end) => {
+                    *rope_tf = crate::rope_transform(hand, end);
+                    *vis = Visibility::Visible;
+                }
+                None => *vis = Visibility::Hidden,
+            }
+        }
+        if let Ok((mut hook_tf, mut vis)) = parts.get_mut(r.hook2_entity) {
+            match r.hook2 {
                 Some(end) => {
                     hook_tf.translation = end;
                     *vis = Visibility::Visible;

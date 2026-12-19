@@ -35,6 +35,27 @@ const PERSON_AIM_RADIUS: f32 = 0.7;
 pub enum Kind {
     Person,
     Car,
+    /// Anything else with a `Grabbable`: rubble, birds, planes.
+    Prop,
+}
+
+/// Something loose the hook can catch besides people and cars. Whatever moves it keeps
+/// `vel` up to date, and takes the rope's pull through `tug`.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Grabbable {
+    pub vel: Vec3,
+    /// Relative to the player's.
+    pub mass: f32,
+    /// Aim at a ball this big round its Transform.
+    pub radius: f32,
+    /// What ropes did to it since its owner last looked: velocity change.
+    pub tug: Vec3,
+}
+
+impl Grabbable {
+    pub fn new(mass: f32, radius: f32) -> Self {
+        Self { vel: Vec3::ZERO, mass, radius, tug: Vec3::ZERO }
+    }
 }
 
 /// Something the hook can catch, and where on it (relative to its Transform).
@@ -43,6 +64,8 @@ pub struct Body {
     pub entity: Entity,
     pub kind: Kind,
     pub local: Vec3,
+    /// Relative to the player's.
+    pub mass: f32,
 }
 
 /// The other end of a rope hooked onto a person or a car.
@@ -60,14 +83,10 @@ pub struct Hooked {
 
 impl Hooked {
     pub fn new(body: Body) -> Self {
-        let mass = match body.kind {
-            Kind::Person => PERSON_MASS,
-            Kind::Car => CAR_MASS,
-        };
         Self {
             body,
             vel: Vec3::ZERO,
-            share: mass / (1.0 + mass),
+            share: body.mass / (1.0 + body.mass),
             tug: Vec3::ZERO,
             pull: Vec3::ZERO,
         }
@@ -77,17 +96,25 @@ impl Hooked {
         match self.body.kind {
             Kind::Person => "got someone",
             Kind::Car => "towing",
+            Kind::Prop => "hooked",
         }
     }
 }
 
-/// The nearest person or car along a ray, within `reach`: (distance, what was hit).
+/// A person, as something to hook (for the autopilot tests).
+pub fn person(entity: Entity) -> Body {
+    Body { entity, kind: Kind::Person, local: Vec3::ZERO, mass: PERSON_MASS }
+}
+
+/// The nearest person, car or other grabbable thing along a ray, within `reach`:
+/// (distance, what was hit).
 pub fn raycast_bodies(
     origin: Vec3,
     dir: Vec3,
     reach: f32,
     cars: &Query<(Entity, &Transform), With<Car>>,
     peds: &Query<(Entity, &Transform), With<Pedestrian>>,
+    props: &Query<(Entity, &Transform, &Grabbable)>,
 ) -> Option<(f32, Body)> {
     let mut best: Option<(f32, Body)> = None;
     let mut consider = |t: f32, body: Body| {
@@ -102,29 +129,47 @@ pub fn raycast_bodies(
         let d = inv * dir;
         let half = CAR_HALF;
         if let Some(t) = ray_aabb(o, d, Vec3::new(-half.x, 0.0, -half.z), Vec3::new(half.x, half.y * 2.0, half.z)) {
-            consider(t, Body { entity, kind: Kind::Car, local: o + d * t });
+            consider(t, Body { entity, kind: Kind::Car, local: o + d * t, mass: CAR_MASS });
         }
     }
-    for (entity, tf) in peds {
-        let oc = origin - tf.translation;
+    let ball = |centre: Vec3, r: f32| {
+        let oc = origin - centre;
         let b = oc.dot(dir);
-        let disc = b * b - (oc.length_squared() - PERSON_AIM_RADIUS * PERSON_AIM_RADIUS);
-        if disc >= 0.0 {
-            let t = -b - disc.sqrt();
-            if t > 0.0 {
-                consider(t, Body { entity, kind: Kind::Person, local: Vec3::ZERO });
-            }
+        let disc = b * b - (oc.length_squared() - r * r);
+        (disc >= 0.0).then(|| -b - disc.sqrt()).filter(|&t| t > 0.0)
+    };
+    for (entity, tf) in peds {
+        if let Some(t) = ball(tf.translation, PERSON_AIM_RADIUS) {
+            consider(t, person(entity));
+        }
+    }
+    for (entity, tf, g) in props {
+        if let Some(t) = ball(tf.translation, g.radius) {
+            consider(t, Body { entity, kind: Kind::Prop, local: Vec3::ZERO, mass: g.mass });
         }
     }
     best
 }
 
-/// Moves the hook along with whoever it's in, before the physics runs. Lets go if
+/// Moves both hooks along with whoever they're in, before the physics runs. Lets go if
 /// they've been destroyed.
 pub fn track(
     mut grapple: ResMut<Grapple>,
+    mut grapple2: ResMut<crate::web2::Grapple2>,
     peds: Query<(&Transform, &Pedestrian)>,
     cars: Query<(&Transform, &Car), Without<Pedestrian>>,
+    props: Query<(&Transform, &Grabbable), (Without<Pedestrian>, Without<Car>)>,
+) {
+    for g in [&mut *grapple, &mut grapple2.0] {
+        track_one(g, &peds, &cars, &props);
+    }
+}
+
+fn track_one(
+    grapple: &mut Grapple,
+    peds: &Query<(&Transform, &Pedestrian)>,
+    cars: &Query<(&Transform, &Car), Without<Pedestrian>>,
+    props: &Query<(&Transform, &Grabbable), (Without<Pedestrian>, Without<Car>)>,
 ) {
     let body = match &*grapple {
         Grapple::Flying { body: Some(h), .. } | Grapple::Attached { body: Some(h), .. } => h.body,
@@ -133,12 +178,13 @@ pub fn track(
     let found = match body.kind {
         Kind::Person => peds.get(body.entity).ok().map(|(tf, p)| (tf.translation + tf.rotation * body.local, p.velocity())),
         Kind::Car => cars.get(body.entity).ok().map(|(tf, c)| (tf.translation + tf.rotation * body.local, c.velocity())),
+        Kind::Prop => props.get(body.entity).ok().map(|(tf, g)| (tf.translation + tf.rotation * body.local, g.vel)),
     };
     let Some((at, vel)) = found else {
         *grapple = Grapple::Idle;
         return;
     };
-    match &mut *grapple {
+    match grapple {
         Grapple::Flying { target: point, body: Some(h), .. } | Grapple::Attached { anchor: point, body: Some(h), .. } => {
             *point = at;
             h.vel = vel;
@@ -149,16 +195,31 @@ pub fn track(
     }
 }
 
-/// Hands what the rope did this frame on to the person or car at the other end (and,
-/// if they're the host's, tells the host).
+/// Hands what the ropes did this frame on to whatever is at the other end (and, if it's
+/// the host's, tells the host).
 pub fn apply(
     shared: Res<Shared>,
     mut out: ResMut<TowOut>,
     mut grapple: ResMut<Grapple>,
+    mut grapple2: ResMut<crate::web2::Grapple2>,
     mut peds: Query<(&mut Transform, &mut Pedestrian)>,
     mut cars: Query<(&mut Transform, &mut Car), Without<Pedestrian>>,
+    mut props: Query<(&mut Transform, &mut Grabbable), (Without<Pedestrian>, Without<Car>)>,
 ) {
-    let Grapple::Attached { body: Some(h), .. } = &mut *grapple else {
+    for g in [&mut *grapple, &mut grapple2.0] {
+        apply_one(g, &shared, &mut out, &mut peds, &mut cars, &mut props);
+    }
+}
+
+fn apply_one(
+    grapple: &mut Grapple,
+    shared: &Shared,
+    out: &mut TowOut,
+    peds: &mut Query<(&mut Transform, &mut Pedestrian)>,
+    cars: &mut Query<(&mut Transform, &mut Car), Without<Pedestrian>>,
+    props: &mut Query<(&mut Transform, &mut Grabbable), (Without<Pedestrian>, Without<Car>)>,
+) {
+    let Grapple::Attached { body: Some(h), .. } = grapple else {
         return;
     };
     if h.tug == Vec3::ZERO && h.pull == Vec3::ZERO {
@@ -176,6 +237,15 @@ pub fn apply(
             car.tow(dv, tf.rotation * (local - Vec3::Y * CAR_HALF.y));
             car.id()
         }),
+        Kind::Prop => {
+            // Props see to telling anyone else themselves (planes do: planes.rs).
+            if let Ok((mut tf, mut g)) = props.get_mut(h.body.entity) {
+                tf.translation += dx;
+                g.vel += dv;
+                g.tug += dv;
+            }
+            None
+        }
     };
     h.tug = Vec3::ZERO;
     h.pull = Vec3::ZERO;
@@ -202,6 +272,7 @@ pub fn apply_remote(
                     ped.tug(dv);
                 }
             }
+            Kind::Prop => {}
             Kind::Car => {
                 if let Some((mut tf, mut car)) = cars.iter_mut().find(|(_, c)| c.id() == id) {
                     tf.translation += dx;
@@ -268,7 +339,7 @@ pub fn debug_tow(
             *grapple = Grapple::Flying {
                 pos: tf.translation + Vec3::Y * 0.8,
                 target: at,
-                body: Some(Hooked::new(Body { entity: e, kind: Kind::Person, local: Vec3::ZERO })),
+                body: Some(Hooked::new(person(e))),
             };
             *picked = Some((e, at));
             info!("tow test: hooking the person at {at} from {}", tf.translation);
@@ -337,7 +408,7 @@ pub fn debug_tow(
             *grapple = Grapple::Flying {
                 pos: tf.translation + Vec3::Y * 0.8,
                 target: ctf.translation + ctf.rotation * rear,
-                body: Some(Hooked::new(Body { entity: e, kind: Kind::Car, local: rear })),
+                body: Some(Hooked::new(Body { entity: e, kind: Kind::Car, local: rear, mass: CAR_MASS })),
             };
             *picked = Some((e, tf.translation));
             info!("tow test: hooking the car at {at} doing {:.1} m/s", car.velocity().length());
