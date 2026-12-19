@@ -285,10 +285,10 @@ pub(crate) fn incoming(
             }
             NetEvent::Explode { rocket, at } => {
                 if let Some((e, _)) = rockets.iter().find(|(_, r)| r.owner == Some(peer) && r.id == rocket) {
-                    commands.entity(e).despawn();
+                    commands.entity(e).try_despawn();
                 }
                 if let Some((e, _)) = grenades.iter().find(|(_, g)| g.owner == Some(peer) && g.id == rocket) {
-                    commands.entity(e).despawn();
+                    commands.entity(e).try_despawn();
                 }
                 blasts.0.push(at);
             }

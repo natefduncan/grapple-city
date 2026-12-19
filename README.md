@@ -78,6 +78,8 @@ cargo test
 | G            | Get into (steal) a car or plane, or get out                   |
 | R            | Respawn                                                       |
 | T            | Talk to the nearest pedestrian (see Pedestrian voices)        |
+| Z            | In the air: open / stow the glider (see below)                |
+| X            | In the air: open / stow the parachute                         |
 | M            | Mute / unmute                                                 |
 | F11          | Toggle fullscreen                                             |
 | Esc          | Pause menu (see below)                                        |
@@ -99,6 +101,7 @@ capture is needed.
 | L1 or L3     | Sprint                                                        |
 | R1           | Use your weapon (hold for the machine gun)                    |
 | R3           | Weapon wheel: push the right stick at a weapon, let it go     |
+| L3 (in the air) | Glider, then parachute, then stow them (see below)         |
 | Square       | Get into (steal) a car or plane, or get out                   |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
@@ -110,6 +113,25 @@ L2, or V / the mouse's back thumb button, fires a second rope from the other han
 works exactly like the first: hold to stay attached, it swings and reels the same way,
 and it can hook people, cars, planes, birds and rubble. With both out, Pip hangs between
 the two. Let go of the button (or jump in the air) to release it.
+
+### Glider and parachute
+
+Every Pip carries both (`src/glide.rs`). Open one in mid-air, with no web attached:
+
+- **Glider** (Z): a hang glider that flies where the camera looks, like the planes.
+  Look down (or hold W) to dive and pick up speed; look up (or hold S) to flare, trading
+  speed for height until it stalls. A and D bank you round. A steady glide covers about
+  5.5 m for every metre down, at about 20 m/s. Pip hangs prone under it, and it needs an
+  arm to hold the bar.
+- **Parachute** (X): pops open with a tug that soaks up however fast you were
+  falling, then lets you down at 4.5 m/s. W A S D drift you about.
+
+Press the same key again to stow it, or the other one to swap. On a controller, L3 in
+the air steps through them: glider, parachute, stowed (on the ground it still sprints). Both pack away when
+you land, catch hold of something with a web, get into a vehicle or die. You can't wall
+run or do air tricks with one out, but the bazooka still works. Other players see your
+glider or parachute. `GRAPPLE_AUTOPILOT_TEST=glide` glides, then swaps to the parachute,
+and logs the glide ratio and sink rate with screenshots.
 
 ### Pause menu
 
@@ -346,7 +368,7 @@ redrawn with blocky dirt walls. Everything falls into the holes. Craters and the
 rubble's starting push come out the same in every player's game.
 
 Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `arsenal`, `steal`, `police`,
-`crater`, `trees`, `interiors` and `density`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
+`crater`, `trees`, `interiors`, `density` and `glide`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
 frame rate up, and what could come next.
 
 ## Sound

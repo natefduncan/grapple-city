@@ -73,10 +73,11 @@ pub enum Sfx {
     SaberHum,
     SaberSwing,
     SaberHit,
+    Canopy,
 }
 
 impl Sfx {
-    const ALL: [Sfx; 28] = [
+    const ALL: [Sfx; 29] = [
         Sfx::Wind,
         Sfx::Reel,
         Sfx::RocketHiss,
@@ -105,6 +106,7 @@ impl Sfx {
         Sfx::SaberHum,
         Sfx::SaberSwing,
         Sfx::SaberHit,
+        Sfx::Canopy,
     ];
 
     /// How far away (m) a positional sound stays at full volume; beyond that it falls off
@@ -166,6 +168,7 @@ impl Sfx {
             Sfx::SaberHum => saber_hum(),
             Sfx::SaberSwing => saber_swing(),
             Sfx::SaberHit => saber_hit(),
+            Sfx::Canopy => canopy(),
         }
     }
 }
@@ -698,6 +701,18 @@ mod synth {
         render(0.12, |t| {
             let flick = osc.run(sweep(t, 900.0, 280.0, 35.0)) * decay(t, 35.0);
             flick + bp.band(n.next(), 2500.0, 1.0) * decay(t, 60.0) * 0.7
+        })
+    }
+
+    /// A glider or parachute popping open: a rustle of fabric, then a deep whump as it
+    /// catches the air.
+    pub fn canopy() -> Vec<f32> {
+        let (mut n, mut bp, mut lp, mut osc) = (Noise::new(131), Svf::default(), Svf::default(), Osc::default());
+        render(0.5, |t| {
+            let rustle = bp.band(n.next(), 1800.0, 0.8) * swell(t, 0.05, 18.0) * 0.6;
+            let catch = (t - 0.08).max(0.0);
+            let whump = lp.low(n.next(), 400.0) * swell(catch, 0.02, 9.0) * 2.5 * (t > 0.08) as u8 as f32;
+            rustle + whump + osc.run(sweep(catch, 95.0, 55.0, 8.0)) * swell(catch, 0.02, 10.0) * 0.5 * (t > 0.08) as u8 as f32
         })
     }
 

@@ -12,7 +12,8 @@
 //!   R1            fire / swing whatever you're holding (hold for the machine gun)
 //!   R3            weapon wheel: push the right stick at a weapon, let go to pick it
 //!   Cross         jump; wall jump; let go of the rope in the air
-//!   L1 or L3      sprint
+//!   L1 or L3      sprint (on the ground)
+//!   L3            in the air: open the glider, swap to the parachute, stow (glide.rs)
 //!   Triangle      respawn
 //!   Share         toggle fullscreen
 //!   Options       pause menu (see menu.rs)
@@ -58,6 +59,8 @@ pub struct Pad {
     pub fullscreen: bool,
     /// Just pressed: the three air tricks, in tricks::TRICKS order.
     pub trick: [bool; 3],
+    /// Just pressed: the next canopy, glider, then parachute, then none (see glide.rs).
+    pub canopy: bool,
 }
 
 /// Radial deadzone, rescaled so movement starts smoothly at the edge of the zone.
@@ -98,6 +101,7 @@ pub(crate) fn read_pads(
         pad.trick[0] |= g.just_pressed(GamepadButton::DPadUp);
         pad.trick[1] |= g.just_pressed(GamepadButton::DPadLeft) || g.just_pressed(GamepadButton::DPadRight);
         pad.trick[2] |= g.just_pressed(GamepadButton::DPadDown);
+        pad.canopy |= g.just_pressed(GamepadButton::LeftThumb);
     }
     pad.move_dir = pad.move_dir.clamp_length_max(1.0);
     pad.look = pad.look.clamp_length_max(1.0);

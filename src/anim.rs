@@ -184,6 +184,7 @@ fn pick_moves(
     grapple: Res<Grapple>,
     grapple2: Res<crate::web2::Grapple2>,
     player: Single<&Player>,
+    gear: Res<crate::glide::Gear>,
     body: Single<Entity, With<PlayerBody>>,
     remotes: Query<&RemotePlayer>,
     mut avatars: Query<(&ChildOf, &mut PipAvatar)>,
@@ -191,12 +192,14 @@ fn pick_moves(
     for (parent, mut a) in &mut avatars {
         let (want, speed) = if parent.parent() == *body {
             let p = *player;
-            let roped = !matches!(*grapple, Grapple::Idle) || !matches!(grapple2.0, Grapple::Idle);
+            // Hanging from a glider or parachute looks like hanging from a rope.
+            let roped = !matches!(*grapple, Grapple::Idle) || !matches!(grapple2.0, Grapple::Idle) || gear.is_out();
             choose(p.vel - p.ground_vel, p.grounded, p.wall.running_on().is_some(), roped)
         } else if let Some(r) = remotes.iter().find(|r| r.body() == parent.parent()) {
             // We aren't told whether they're on the ground; barely moving up or down will do.
             let vel = r.velocity();
-            choose(vel, vel.y.abs() < 1.5, false, r.hooked())
+            let canopy = r.canopy != crate::glide::Canopy::None;
+            choose(vel, vel.y.abs() < 1.5 && !canopy, false, r.hooked() || canopy)
         } else {
             continue;
         };
