@@ -94,6 +94,14 @@ capture is needed.
 Stick dead zone and look speed are `STICK_DEADZONE` in `src/pad.rs` and `PAD_LOOK_SPEED`
 in `src/main.rs`.
 
+## Sky
+
+The sky is `assets/sky.png`, an equirectangular panorama (a 2:1 image, the layout most
+downloadable skies come in). The game turns it into a cubemap when it starts and matches
+the fog to the colour just above the horizon. Swap in any other 2:1 PNG to change it;
+if the file is missing the game falls back to a flat sky. `cargo run` finds `assets/` in
+the project folder; to run the `.exe` on its own, keep an `assets/` folder next to it.
+
 ## Destruction
 
 - **You:** crash into a building, car or person too fast and a limb comes off; much too

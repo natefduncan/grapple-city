@@ -37,6 +37,7 @@ mod injury;
 mod net;
 mod pad;
 mod pedestrians;
+mod sky;
 mod streets;
 mod traffic;
 mod wallrun;
@@ -113,6 +114,7 @@ fn main() {
             debris::DebrisPlugin,
             injury::InjuryPlugin,
             pad::PadPlugin,
+            sky::SkyPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
