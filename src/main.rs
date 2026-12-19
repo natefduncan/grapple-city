@@ -130,6 +130,10 @@ fn random_spawn() -> Vec3 {
 
 fn main() {
     App::new()
+        // A command on something that's already gone (a person, car or cop destroyed
+        // earlier the same frame, say) logs a warning rather than crashing the game.
+        // With Bevy's "debug" feature (Cargo.toml) the warning names the command.
+        .set_error_handler(bevy::ecs::error::warn)
         .insert_resource(ClearColor(Color::srgb(0.62, 0.72, 0.82)))
         .insert_resource(GlobalAmbientLight {
             brightness: 400.0,

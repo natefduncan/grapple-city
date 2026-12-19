@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bevy = "0.20"
+# "debug" names the failing command in error logs (see main.rs).
+bevy = { version = "0.20", features = ["debug"] }
 rand = "0.9"
 # Pedestrian voices: lines from OpenRouter over HTTPS (TLS per platform, below),
 # spoken locally by Piper.

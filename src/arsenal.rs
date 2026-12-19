@@ -620,7 +620,7 @@ fn fade_tracers(mut commands: Commands, time: Res<Time>, mut tracers: Query<(Ent
         tr.age += time.delta_secs();
         let u = tr.age / tr.life;
         if u >= 1.0 {
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
             continue;
         }
         let w = tr.width * (1.0 - u);
@@ -757,7 +757,7 @@ fn fly_grenades(
     for (e, mut g, mut tf) in &mut grenades {
         g.fuse -= dt;
         if g.fuse <= 0.0 {
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
             // Other players' grenades go off when their game says so (weapons::incoming).
             if g.owner.is_none() {
                 blasts.0.push(tf.translation);
@@ -816,7 +816,7 @@ fn deflect(
         }
         r.vel = -r.vel + Vec3::Y * 4.0;
         tf.look_to(r.vel, Vec3::Y);
-        commands.entity(e).remove::<Hunter>();
+        commands.entity(e).try_remove::<Hunter>();
         armory.side = if armory.side > 0.0 { -1.0 } else { 1.0 };
         armory.swing = SWING_TIME;
         sound::play(&mut commands, Sfx::Clink, Some(tf.translation), 0.8);
@@ -888,7 +888,7 @@ fn hold(
             armory.hum = Some(hum);
         }
         (false, Some(hum)) => {
-            commands.entity(hum).despawn();
+            commands.entity(hum).try_despawn();
             armory.hum = None;
         }
         _ => {}
