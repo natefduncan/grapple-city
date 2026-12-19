@@ -1,21 +1,26 @@
-//! Stealing cars and planes.
+//! Stealing cars, bikes, planes and helicopters.
 //!
-//! Walk up to a car (or one of the planes parked at the edge of the map) and press G
-//! (□ on a controller) to get in; press it again to get out. A stolen vehicle is yours:
-//! it leaves the traffic (or the airfield) for everyone and you drive it here, with
-//! arcade physics: W/S throttle and brake, A/D steer, Space handbrake. A plane flies
-//! where the camera looks; W/S for more or less throttle, and it needs speed to take
-//! off. Both webs and the bazooka still work: the ropes pull on the vehicle (a little:
+//! Walk up to a car, a bike (pulling its rider off), one of the planes parked at the
+//! airport or a helicopter on a helipad and press G (□ on a controller) to get in; press
+//! it again to get out. Planes and helicopters can be taken in flight too: get close, or
+//! hook one with the rope, and press G to climb aboard and throw the pilot out (the
+//! police helicopter included). A stolen vehicle is yours: it leaves the traffic (or the
+//! airfield, or the sky) for everyone and you drive it here, with arcade physics: W/S
+//! throttle and brake, A/D steer, Space handbrake. A plane flies where the camera looks;
+//! W/S for more or less throttle, and it needs speed to take off. A helicopter turns to
+//! where the camera looks: W/S/A/D to fly about, Space to climb, Shift or Ctrl to come
+//! down. Both webs and the bazooka still work: the ropes pull on the vehicle (a little:
 //! it's heavy). While inside you can't be hurt; if the vehicle is wrecked you're thrown
 //! out where it was.
 //!
 //! In multiplayer your vehicle travels with your player (see net.rs: `RideInfo`), and
-//! other players see you drawn as it. Taking a car or plane tells everyone (a
-//! world::Gone event), so it disappears from their traffic or airfield too.
+//! other players see you drawn as it. Taking a car, plane, helicopter or bike tells
+//! everyone (a world::Gone event), so it disappears from their traffic, airfield or sky
+//! too.
 
 use std::collections::HashMap;
 
-use bevy::prelude::*;
+use bevy::{ecs::system::SystemParam, prelude::*};
 
 use crate::{
     city::City,
@@ -24,31 +29,50 @@ use crate::{
     minimap::MapDot,
     net::{NetEvent, Outbox, RemotePlayer},
     pad::Pad,
-    planes::{self, PlaneAssets},
+    planes::{self, Plane, PlaneAssets},
+    police::{self, Heli, PoliceAssets, HELI_GEAR, POLICE_PAINT},
     regions::{self, Boat, BoatFleet},
+    riders::{self, Rider, RiderAssets, RiderHit, RiderHits, RiderSpots},
     streets::{ground_height, push_sphere_out_of_aabb},
+    tow::Grabbable,
     traffic::{self, Car, CarAssets, CarBox, CarColliders, CarHits, CarRespawns},
     weapons::Blasts,
-    world::{GoneIn, Shared, GONE_CAR, GONE_PARKED, GONE_BOAT},
-    Player, PlayerBody, GRAVITY,
+    world::{GoneIn, Shared, GONE_BOAT, GONE_CAR, GONE_HIJACKED, GONE_PARKED, GONE_PARKED_HELI},
+    Grapple, Player, PlayerBody, GRAVITY,
 };
 
 pub const RIDE_CAR: u8 = 1;
 pub const RIDE_PLANE: u8 = 2;
 pub const RIDE_BOAT: u8 = 3;
+pub const RIDE_BIKE: u8 = 4;
+pub const RIDE_HELI: u8 = 5;
 const BOAT_REACH: f32 = 8.0;
 const BOAT_SPEED: f32 = 26.0;
 const BOAT_HEALTH: f32 = 100.0;
 
 /// How close you have to be to get in.
 const CAR_REACH: f32 = 4.5;
+const BIKE_REACH: f32 = 3.0;
 const PLANE_REACH: f32 = 10.0;
-/// Cars.
-const CAR_TOP_SPEED: f32 = 36.0;
-const CAR_REVERSE: f32 = 12.0;
-const CAR_ACCEL: f32 = 15.0;
-const CAR_BRAKE: f32 = 28.0;
+const HELI_REACH: f32 = 7.0;
+/// To get into a plane or helicopter in flight (or anything on the end of your rope).
+const AIR_REACH: f32 = 15.0;
+/// Cars and bikes: how they handle.
+struct Handling {
+    top: f32,
+    reverse: f32,
+    accel: f32,
+    brake: f32,
+    /// How quickly they turn (rad/s at a modest speed).
+    turn: f32,
+}
+const CAR: Handling = Handling { top: 36.0, reverse: 12.0, accel: 15.0, brake: 28.0, turn: 1.9 };
+const MOTO: Handling = Handling { top: 34.0, reverse: 4.0, accel: 18.0, brake: 30.0, turn: 2.6 };
+const BICYCLE: Handling = Handling { top: 15.0, reverse: 3.0, accel: 6.0, brake: 14.0, turn: 2.8 };
 const CAR_HEALTH: f32 = 100.0;
+const BIKE_HEALTH: f32 = 50.0;
+/// A bike's collision box, half size.
+const BIKE_HALF: Vec3 = Vec3::new(0.3, 0.7, 1.0);
 /// Planes.
 const PLANE_TOP_SPEED: f32 = 62.0;
 const TAKE_OFF: f32 = 26.0;
@@ -56,14 +80,24 @@ const STALL: f32 = 20.0;
 const PLANE_HEALTH: f32 = 60.0;
 /// A plane's wheels: its origin sits this far above the ground when parked.
 const GEAR: f32 = 1.6;
+/// Helicopters: top speed, climb rate, how fast they turn.
+const HELI_TOP_SPEED: f32 = 34.0;
+const HELI_CLIMB: f32 = 14.0;
+const HELI_TURN: f32 = 2.2;
+const HELI_HEALTH: f32 = 70.0;
+/// A helicopter's collision box, half size.
+const HELI_HALF: Vec3 = Vec3::new(1.2, 1.2, 2.6);
 /// How much of what the ropes do reaches the vehicle.
 const ROPE_SHARE_CAR: f32 = 0.35;
+const ROPE_SHARE_BIKE: f32 = 0.6;
 const ROPE_SHARE_PLANE: f32 = 0.06;
+const ROPE_SHARE_HELI: f32 = 0.12;
 /// Abandoned vehicles go when this old and nobody's near.
 const ABANDONED_FOR: f32 = 90.0;
-/// A parked plane is replaced this long after it's taken.
+/// A parked plane or helicopter is replaced this long after it's taken.
 const PARKED_RETURN: f32 = 60.0;
 const PARKED: [(Vec3, Vec3); 6] = crate::regions::PARKED_PLANES;
+const HELIPADS: [(Vec3, Vec3); 3] = crate::regions::HELIPADS;
 
 /// What other players need to draw your vehicle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,7 +130,7 @@ impl Riding {
     }
 }
 
-/// A stolen car or plane (ours: no one else has it).
+/// A stolen car, bike, plane or helicopter (ours: no one else has it).
 #[derive(Component)]
 pub struct Driven {
     kind: u8,
@@ -104,9 +138,9 @@ pub struct Driven {
     paint: u8,
     pub vel: Vec3,
     health: f32,
-    /// Cars: half the size of the box, which sits on the street.
+    /// Cars and bikes: half the size of the box, which sits on the street.
     half: Vec3,
-    /// Cars: heading (rotation about Y; 0 faces -Z).
+    /// Cars, bikes and helicopters: heading (rotation about Y; 0 faces -Z).
     yaw: f32,
     /// Planes: airspeed.
     speed: f32,
@@ -117,9 +151,46 @@ pub struct Driven {
     idle: f32,
 }
 
-/// A plane waiting at the edge of the map.
+impl Driven {
+    fn new(kind: u8, model: u8, paint: u8, rot: Quat, vel: Vec3) -> Self {
+        let (health, half) = match kind {
+            RIDE_CAR => (CAR_HEALTH, traffic::CAR_HALF),
+            RIDE_BIKE => (BIKE_HEALTH, BIKE_HALF),
+            RIDE_PLANE => (PLANE_HEALTH, Vec3::ZERO),
+            RIDE_BOAT => (BOAT_HEALTH, Vec3::new(1.35, 0.5, 3.7)),
+            _ => (HELI_HEALTH, HELI_HALF),
+        };
+        let dir = if vel.length() > 1.0 { vel.normalize() } else { rot * Vec3::NEG_Z };
+        Driven { kind, model, paint, vel, health, half, yaw: yaw_of(rot), speed: vel.length(), dir, grounded: false, idle: 0.0 }
+    }
+
+    fn info(&self, rot: Quat) -> RideInfo {
+        RideInfo { kind: self.kind, model: self.model, paint: self.paint, rot }
+    }
+
+    fn reach(&self) -> f32 {
+        match self.kind {
+            RIDE_CAR => CAR_REACH,
+            RIDE_BIKE => BIKE_REACH,
+            RIDE_BOAT => BOAT_REACH,
+            _ if !self.grounded => AIR_REACH,
+            RIDE_PLANE => PLANE_REACH,
+            _ => HELI_REACH,
+        }
+    }
+}
+
+/// A plane waiting at the airport.
 #[derive(Component)]
 struct Parked(u8);
+
+/// A helicopter waiting on a helipad.
+#[derive(Component)]
+struct ParkedHeli(u8);
+
+/// The person on a stolen bike: shown while someone's riding it.
+#[derive(Component)]
+struct Seated;
 
 /// The "press G" hint.
 #[derive(Component)]
@@ -132,7 +203,7 @@ impl Plugin for VehiclesPlugin {
         app.init_resource::<Riding>()
             .init_resource::<ParkedReturn>()
             .add_systems(Startup, setup_prompt)
-            .add_systems(Update, (taken, park_planes, prompt, remote_rides))
+            .add_systems(Update, (taken, park_planes, park_helis, prompt, remote_rides, show_seated))
             .add_systems(
                 Update,
                 (enter_exit, drive)
@@ -149,7 +220,11 @@ impl Plugin for VehiclesPlugin {
 
 /// Where the player sits, relative to the vehicle's Transform.
 fn seat(kind: u8) -> Vec3 {
-    match kind { RIDE_CAR | RIDE_BOAT => Vec3::Y, _ => Vec3::ZERO }
+    match kind {
+        RIDE_CAR | RIDE_BOAT => Vec3::Y,
+        RIDE_BIKE => Vec3::Y * 1.3,
+        _ => Vec3::ZERO,
+    }
 }
 
 fn yaw_of(rot: Quat) -> f32 {
@@ -161,6 +236,124 @@ fn forward(yaw: f32) -> Vec3 {
     Vec3::new(-yaw.sin(), 0.0, -yaw.cos())
 }
 
+/// Brings riderless bikes into the world (see riders.rs).
+#[derive(SystemParam)]
+pub(crate) struct BikeMaker<'w> {
+    assets: Option<Res<'w, RiderAssets>>,
+}
+
+impl BikeMaker<'_> {
+    /// A bike nobody's on, at `tf` (on the ground, facing -Z), rolling at `vel`.
+    pub(crate) fn spawn(&self, commands: &mut Commands, tf: Transform, vel: Vec3, model: u8, paint: u8) -> Option<Entity> {
+        let assets = self.assets.as_ref()?;
+        Some(spawn_bike(commands, assets, tf, vel, model, paint))
+    }
+}
+
+fn spawn_bike(commands: &mut Commands, assets: &RiderAssets, tf: Transform, vel: Vec3, model: u8, paint: u8) -> Entity {
+    let rot = Quat::from_rotation_y(yaw_of(tf.rotation));
+    let e = commands.spawn((Driven::new(RIDE_BIKE, model, paint, rot, vel), Transform::from_translation(tf.translation).with_rotation(rot), Visibility::default())).id();
+    if let Some(person) = riders::bike_visual(commands, assets, e, model, paint, true) {
+        commands.entity(person).insert((Seated, Visibility::Hidden));
+    }
+    e
+}
+
+/// Something to get into.
+#[derive(Clone, Copy)]
+enum Pick {
+    Car(Entity),
+    Parked(Entity, u8),
+    Boat(Entity),
+    ParkedHeli(Entity, u8),
+    Driven(Entity),
+    /// Someone on a bike.
+    Rider(Entity),
+    /// One of the planes flying about.
+    Plane(Entity),
+    /// The police helicopter.
+    PoliceHeli(Entity),
+}
+
+/// Everything near enough to get into.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+struct Nearby<'w, 's> {
+    cars: Query<'w, 's, (Entity, &'static Car, &'static Transform), Without<Player>>,
+    parked: Query<'w, 's, (Entity, &'static Parked, &'static Transform), Without<Player>>,
+    helipads: Query<'w, 's, (Entity, &'static ParkedHeli, &'static Transform), Without<Player>>,
+    boats: Query<'w, 's, (Entity, &'static Boat, &'static Transform), Without<Player>>,
+    driven: Query<'w, 's, (Entity, &'static Driven, &'static Transform), Without<Player>>,
+    planes: Query<'w, 's, (Entity, &'static Plane, &'static Transform, &'static Grabbable), Without<Player>>,
+    police: Query<'w, 's, (Entity, &'static Transform, &'static Grabbable), (With<Heli>, Without<Player>)>,
+    spots: Res<'w, RiderSpots>,
+    riders: Query<'w, 's, &'static Rider>,
+}
+
+impl Nearby<'_, '_> {
+    /// The nearest thing to get into from `me`; `roped` is whatever's on the end of
+    /// our rope (that's close enough wherever it is).
+    fn pick(&self, me: Vec3, roped: Option<Entity>) -> Option<Pick> {
+        let mut best: Option<(f32, Pick)> = None;
+        let mut consider = |e: Entity, at: Vec3, reach: f32, pick: Pick| {
+            let d = if roped == Some(e) { 0.0 } else { at.distance(me) };
+            if d < reach && best.as_ref().is_none_or(|(b, _)| d < *b) {
+                best = Some((d, pick));
+            }
+        };
+        for (e, _, tf) in &self.cars {
+            consider(e, tf.translation, CAR_REACH, Pick::Car(e));
+        }
+        for (e, spot, tf) in &self.parked {
+            consider(e, tf.translation, PLANE_REACH, Pick::Parked(e, spot.0));
+        }
+        for (e, _, tf) in &self.boats {
+            consider(e, tf.translation, BOAT_REACH, Pick::Boat(e));
+        }
+        for (e, spot, tf) in &self.helipads {
+            consider(e, tf.translation, HELI_REACH, Pick::ParkedHeli(e, spot.0));
+        }
+        for (e, d, tf) in &self.driven {
+            consider(e, tf.translation, d.reach(), Pick::Driven(e));
+        }
+        for (e, _, tf, _) in &self.planes {
+            consider(e, tf.translation, AIR_REACH, Pick::Plane(e));
+        }
+        for (e, tf, _) in &self.police {
+            consider(e, tf.translation, AIR_REACH, Pick::PoliceHeli(e));
+        }
+        for &(e, at, _) in &self.spots.0 {
+            if self.riders.get(e).is_ok_and(|r| r.bike().is_some()) {
+                consider(e, at, BIKE_REACH + 0.5, Pick::Rider(e));
+            }
+        }
+        best.map(|b| b.1)
+    }
+}
+
+/// What the rope (either one) is hooked into, if anything.
+fn roped(grapple: &Grapple) -> Option<Entity> {
+    match grapple {
+        Grapple::Attached { body: Some(h), .. } | Grapple::Flying { body: Some(h), .. } => Some(h.body.entity),
+        _ => None,
+    }
+}
+
+/// Bits of the world `enter_exit` takes things from.
+#[derive(SystemParam)]
+struct Taking<'w> {
+    outbox: ResMut<'w, Outbox>,
+    respawns: ResMut<'w, CarRespawns>,
+    returning: ResMut<'w, ParkedReturn>,
+    boat_fleet: ResMut<'w, BoatFleet>,
+    infamy: ResMut<'w, police::Infamy>,
+    hijacked: ResMut<'w, planes::Hijacked>,
+    rider_hits: ResMut<'w, RiderHits>,
+    bikes: BikeMaker<'w>,
+    grapple: ResMut<'w, Grapple>,
+    time: Res<'w, Time>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enter_exit(
     mut commands: Commands,
@@ -168,17 +361,10 @@ fn enter_exit(
     gamepads: Query<&Gamepad>,
     shared: Res<Shared>,
     mut riding: ResMut<Riding>,
-    mut outbox: ResMut<Outbox>,
-    mut respawns: ResMut<CarRespawns>,
-    mut returning: ResMut<ParkedReturn>,
-    mut boat_fleet: ResMut<BoatFleet>,
-    mut infamy: ResMut<crate::police::Infamy>,
+    mut take: Taking,
     mut player: Single<(&mut Player, &mut Transform, &mut Injuries)>,
     mut body: Single<&mut Visibility, With<PlayerBody>>,
-    cars: Query<(Entity, &Car, &Transform), Without<Player>>,
-    parked: Query<(Entity, &Parked, &Transform), Without<Player>>,
-    boats: Query<(Entity, &Boat, &Transform), Without<Player>>,
-    mut driven: Query<(Entity, &mut Driven, &Transform), Without<Player>>,
+    near: Nearby,
 ) {
     let pressed = keys.just_pressed(KeyCode::KeyG) || gamepads.iter().any(|g| g.just_pressed(GamepadButton::West));
     if !pressed {
@@ -187,8 +373,14 @@ fn enter_exit(
     let (ref mut p, ref mut ptf, ref mut inj) = *player;
     if let Some(ride) = riding.0.take() {
         // Out, beside it.
-        if let Ok((_, d, tf)) = driven.get(ride.entity) {
-            let side = tf.rotation * Vec3::X * if d.kind == RIDE_CAR { d.half.x + 1.2 } else { 3.0 };
+        if let Ok((_, d, tf)) = near.driven.get(ride.entity) {
+            let side = tf.rotation
+                * Vec3::X
+                * match d.kind {
+                    RIDE_CAR => d.half.x + 1.2,
+                    RIDE_BIKE => 1.0,
+                    _ => 3.0,
+                };
             ptf.translation = tf.translation + side + Vec3::Y * 1.2;
             p.vel = d.vel * 0.6;
         }
@@ -201,100 +393,137 @@ fn enter_exit(
         return;
     }
     let me = ptf.translation;
-    // The nearest thing to get into.
-    enum Pick {
-        Car(Entity),
-        Parked(Entity, u8),
-        Boat(Entity),
-        Driven(Entity),
-    }
-    let mut best: Option<(f32, Pick)> = None;
-    let mut consider = |d: f32, reach: f32, pick: Pick| {
-        if d < reach && best.as_ref().is_none_or(|(b, _)| d < *b) {
-            best = Some((d, pick));
-        }
-    };
-    for (e, _, tf) in &cars {
-        consider(tf.translation.distance(me), CAR_REACH, Pick::Car(e));
-    }
-    for (e, spot, tf) in &parked {
-        consider(tf.translation.distance(me), PLANE_REACH, Pick::Parked(e, spot.0));
-    }
-    for (e, _, tf) in &boats {
-        consider(tf.translation.distance(me), BOAT_REACH, Pick::Boat(e));
-    }
-    for (e, d, tf) in &driven {
-        let reach=match d.kind { RIDE_CAR => CAR_REACH, RIDE_BOAT => BOAT_REACH, _ => PLANE_REACH };
-        consider(tf.translation.distance(me), reach, Pick::Driven(e));
-    }
-    let Some((_, pick)) = best else {
+    let on_rope = roped(&take.grapple);
+    let Some(pick) = near.pick(me, on_rope) else {
         return;
     };
     // (`drive` puts us in the seat this frame.)
     let (entity, info) = match pick {
         Pick::Car(e) => {
-            let Ok((_, car, tf)) = cars.get(e) else {
+            let Ok((_, car, tf)) = near.cars.get(e) else {
                 return;
             };
-            let (id, model, paint, half) = traffic::take_car(car, &mut respawns, shared.host);
-            outbox.0.push(NetEvent::Gone { what: GONE_CAR, id, vel: Vec3::ZERO });
-            let yaw = yaw_of(tf.rotation);
-            let rot = Quat::from_rotation_y(yaw);
-            commands.entity(e).remove::<Car>().insert((
-                Driven { kind: RIDE_CAR, model, paint, vel: Vec3::ZERO, health: CAR_HEALTH, half, yaw, speed: 0.0, dir: Vec3::NEG_Z, grounded: true, idle: 0.0 },
-                Transform::from_translation(tf.translation.with_y(ground_height(tf.translation))).with_rotation(rot),
-            ));
+            let (id, model, paint, half) = traffic::take_car(car, &mut take.respawns, shared.host);
+            take.outbox.0.push(NetEvent::Gone { what: GONE_CAR, id, vel: Vec3::ZERO });
+            let rot = Quat::from_rotation_y(yaw_of(tf.rotation));
+            let mut d = Driven::new(RIDE_CAR, model, paint, rot, Vec3::ZERO);
+            d.half = half;
+            d.grounded = true;
+            commands.entity(e).remove::<Car>().insert((d, Transform::from_translation(tf.translation.with_y(ground_height(tf.translation))).with_rotation(rot)));
             info!("stole car {id}");
-            infamy.crime(crate::police::CRIME_STEAL);
+            take.infamy.crime(police::CRIME_STEAL);
             (e, RideInfo { kind: RIDE_CAR, model, paint, rot })
         }
         Pick::Parked(e, spot) => {
-            let Ok((_, _, tf)) = parked.get(e) else {
+            let Ok((_, _, tf)) = near.parked.get(e) else {
                 return;
             };
-            outbox.0.push(NetEvent::Gone { what: GONE_PARKED, id: spot as u16, vel: Vec3::ZERO });
-            returning.0[spot as usize % PARKED.len()] = PARKED_RETURN;
-            commands.entity(e).remove::<Parked>().insert(Driven {
-                kind: RIDE_PLANE,
-                model: 0,
-                paint: spot,
-                vel: Vec3::ZERO,
-                health: PLANE_HEALTH,
-                half: Vec3::ZERO,
-                yaw: 0.0,
-                speed: 0.0,
-                dir: tf.rotation * Vec3::NEG_Z,
-                grounded: true,
-                idle: 0.0,
-            });
+            take.outbox.0.push(NetEvent::Gone { what: GONE_PARKED, id: spot as u16, vel: Vec3::ZERO });
+            take.returning.planes[spot as usize % PARKED.len()] = PARKED_RETURN;
+            let mut d = Driven::new(RIDE_PLANE, 0, spot, tf.rotation, Vec3::ZERO);
+            d.grounded = true;
+            let info = d.info(tf.rotation);
+            commands.entity(e).remove::<Parked>().insert(d);
             info!("stole the plane parked at spot {spot}");
-            infamy.crime(crate::police::CRIME_STEAL);
-            (e, RideInfo { kind: RIDE_PLANE, model: 0, paint: spot, rot: tf.rotation })
+            take.infamy.crime(police::CRIME_STEAL);
+            (e, info)
         }
         Pick::Boat(e) => {
-            let Ok((_,boat,tf))=boats.get(e) else { return; };
-            let (id,model,paint,vel)=(boat.id,boat.model,boat.paint,boat.vel);
-            boat_fleet.taken(id);
-            outbox.0.push(NetEvent::Gone { what:GONE_BOAT,id,vel:Vec3::ZERO });
-            commands.entity(e).remove::<Boat>().insert(Driven {
-                kind:RIDE_BOAT,model,paint,vel,health:BOAT_HEALTH,half:Vec3::new(1.35,0.5,3.7),
-                yaw:yaw_of(tf.rotation),speed:0.0,dir:tf.rotation*Vec3::NEG_Z,grounded:true,idle:0.0,
-            });
-            infamy.crime(crate::police::CRIME_STEAL);
-            info!("stole boat {id}");
-            (e,RideInfo { kind:RIDE_BOAT,model,paint,rot:tf.rotation })
-        }
-        Pick::Driven(e) => {
-            let Ok((_, mut d, tf)) = driven.get_mut(e) else {
+            let Ok((_, boat, tf)) = near.boats.get(e) else {
                 return;
             };
-            d.idle = 0.0;
-            (e, RideInfo { kind: d.kind, model: d.model, paint: d.paint, rot: tf.rotation })
+            let (id, model, paint, vel) = (boat.id, boat.model, boat.paint, boat.vel);
+            take.boat_fleet.taken(id);
+            take.outbox.0.push(NetEvent::Gone { what: GONE_BOAT, id, vel: Vec3::ZERO });
+            let mut d = Driven::new(RIDE_BOAT, model, paint, tf.rotation, vel);
+            d.grounded = true;
+            d.speed = 0.0;
+            d.dir = tf.rotation * Vec3::NEG_Z;
+            commands.entity(e).remove::<Boat>().insert(d);
+            take.infamy.crime(police::CRIME_STEAL);
+            info!("stole boat {id}");
+            (e, RideInfo { kind: RIDE_BOAT, model, paint, rot: tf.rotation })
+        }
+        Pick::ParkedHeli(e, spot) => {
+            let Ok((_, _, tf)) = near.helipads.get(e) else {
+                return;
+            };
+            take.outbox.0.push(NetEvent::Gone { what: GONE_PARKED_HELI, id: spot as u16, vel: Vec3::ZERO });
+            take.returning.helis[spot as usize % HELIPADS.len()] = PARKED_RETURN;
+            let mut d = Driven::new(RIDE_HELI, 0, spot, tf.rotation, Vec3::ZERO);
+            d.grounded = true;
+            let info = d.info(tf.rotation);
+            commands.entity(e).remove::<ParkedHeli>().insert(d);
+            info!("stole the helicopter on helipad {spot}");
+            take.infamy.crime(police::CRIME_STEAL);
+            (e, info)
+        }
+        Pick::Plane(e) => {
+            let Ok((_, plane, tf, g)) = near.planes.get(e) else {
+                return;
+            };
+            let id = plane.id();
+            take.hijacked.0.insert(id, take.time.elapsed_secs());
+            take.outbox.0.push(NetEvent::Gone { what: GONE_HIJACKED, id, vel: g.vel });
+            let d = Driven::new(RIDE_PLANE, 0, id as u8, tf.rotation, g.vel);
+            let info = d.info(tf.rotation);
+            commands.entity(e).remove::<(Plane, Grabbable)>().insert(d);
+            info!("hijacked plane {id} at {:.0} m, {:.0} m/s", tf.translation.y, g.vel.length());
+            take.infamy.crime(police::CRIME_STEAL);
+            (e, info)
+        }
+        Pick::PoliceHeli(e) => {
+            let Ok((_, tf, g)) = near.police.get(e) else {
+                return;
+            };
+            let d = Driven::new(RIDE_HELI, 0, POLICE_PAINT, tf.rotation, g.vel);
+            let info = d.info(tf.rotation);
+            commands.entity(e).remove::<(Heli, Grabbable)>().insert((d, MapDot { color: Color::srgb(0.25, 0.55, 0.7), size: 8.0 }));
+            info!("hijacked the police helicopter");
+            take.infamy.crime(police::CRIME_STEAL * 2.0);
+            (e, info)
+        }
+        Pick::Rider(e) => {
+            let (Ok(rider), Some(&(_, at, vel))) = (near.riders.get(e), near.spots.0.iter().find(|s| s.0 == e)) else {
+                return;
+            };
+            let Some(model) = rider.bike() else {
+                return;
+            };
+            // Off they come.
+            let off = (at - me).with_y(0.0).normalize_or(Vec3::X);
+            take.rider_hits.0.push(RiderHit { rider: e, fling: off * 5.0 + Vec3::Y * 3.0, ours: true, stolen: true });
+            let tf = Transform::from_translation(at.with_y(ground_height(at))).looking_to(vel.with_y(0.0).normalize_or(off.cross(Vec3::Y)), Vec3::Y);
+            let Some(bike) = take.bikes.spawn(&mut commands, tf, vel, model, rider.paint()) else {
+                return;
+            };
+            info!("took rider {}'s bike", rider.id());
+            take.infamy.crime(police::CRIME_STEAL);
+            (bike, RideInfo { kind: RIDE_BIKE, model, paint: rider.paint(), rot: tf.rotation })
+        }
+        Pick::Driven(e) => {
+            let Ok((_, d, tf)) = near.driven.get(e) else {
+                return;
+            };
+            (e, d.info(tf.rotation))
         }
     };
+    if on_rope == Some(entity) || matches!(pick, Pick::Plane(_) | Pick::PoliceHeli(_)) {
+        // Climbed aboard: let go of the rope.
+        *take.grapple = Grapple::Idle;
+    }
     riding.0 = Some(Ride { entity, info, pos: me, vel: Vec3::ZERO });
     **body = Visibility::Hidden;
     crate::sound::play(&mut commands, crate::sound::Sfx::Land, Some(me), 0.5);
+}
+
+/// What the player's asking a helicopter to do.
+struct HeliControl {
+    forward: f32,
+    side: f32,
+    lift: f32,
+    /// Where the camera looks (yaw).
+    yaw: f32,
 }
 
 /// Driving and flying, ours and abandoned ones. Puts the player in the seat.
@@ -304,6 +533,7 @@ fn drive(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     pad: Res<Pad>,
+    gamepads: Query<&Gamepad>,
     city: Res<City>,
     mut riding: ResMut<Riding>,
     mut colliders: ResMut<CarColliders>,
@@ -349,6 +579,10 @@ fn drive(
     }
     let handbrake = keys.pressed(KeyCode::Space) || pad.brake;
     let look = camera.forward().as_vec3();
+    // Helicopters: up and down too.
+    let up = keys.pressed(KeyCode::Space) || gamepads.iter().any(|g| g.pressed(GamepadButton::South));
+    let down = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ControlLeft, KeyCode::KeyC]) || pad.sprint;
+    let lift = up as i32 as f32 - down as i32 as f32;
 
     // A just-taken boat had an ambient collider earlier this frame.
     colliders.0.retain(|b| !driven.contains(b.entity));
@@ -362,20 +596,35 @@ fn drive(
             commands.entity(e).despawn();
             continue;
         }
-        let wrecked = if d.kind == RIDE_CAR {
-            drive_car(&mut d, &mut tf, throttle, steer, handbrake, dt, &city, &others, e, &mut hits);
-            colliders.0.push(CarBox { center: tf.translation + tf.rotation * Vec3::Y * d.half.y, rot: tf.rotation, half: d.half, vel: d.vel, entity: e });
-            d.health <= 0.0
-        } else if d.kind == RIDE_BOAT {
-            drive_boat(&mut d,&mut tf,throttle,steer,handbrake,dt,&city,&others,e,&mut hits);
-            regions::boat_colliders(e,&tf,d.vel,d.model,&mut colliders);
-            d.health <= 0.0
-        } else {
-            let crashed = fly_plane(&mut d, &mut tf, if ours { Some((throttle, look)) } else { None }, dt, &city);
-            for (offset, half) in planes::BOXES {
-                colliders.0.push(CarBox { center: tf.transform_point(offset), rot: tf.rotation, half, vel: d.vel, entity: e });
+        let wrecked = match d.kind {
+            RIDE_CAR | RIDE_BIKE => {
+                let handling = match (d.kind, d.model) {
+                    (RIDE_CAR, _) => &CAR,
+                    (_, riders::MOTO) => &MOTO,
+                    _ => &BICYCLE,
+                };
+                drive_car(&mut d, &mut tf, handling, throttle, steer, handbrake, dt, &city, &others, e, &mut hits);
+                colliders.0.push(CarBox { center: tf.translation + tf.rotation * Vec3::Y * d.half.y, rot: tf.rotation, half: d.half, vel: d.vel, entity: e });
+                d.health <= 0.0
             }
-            crashed || d.health <= 0.0
+            RIDE_BOAT => {
+                drive_boat(&mut d, &mut tf, throttle, steer, handbrake, dt, &city, &others, e, &mut hits);
+                regions::boat_colliders(e, &tf, d.vel, d.model, &mut colliders);
+                d.health <= 0.0
+            }
+            RIDE_PLANE => {
+                let crashed = fly_plane(&mut d, &mut tf, if ours { Some((throttle, look)) } else { None }, dt, &city);
+                for (offset, half) in planes::BOXES {
+                    colliders.0.push(CarBox { center: tf.transform_point(offset), rot: tf.rotation, half, vel: d.vel, entity: e });
+                }
+                crashed || d.health <= 0.0
+            }
+            _ => {
+                let control = ours.then(|| HeliControl { forward: throttle, side: steer, lift, yaw: yaw_of(camera.rotation) });
+                let crashed = fly_heli(&mut d, &mut tf, control, dt, &city);
+                colliders.0.push(CarBox { center: tf.translation, rot: tf.rotation, half: d.half, vel: d.vel, entity: e });
+                crashed || d.health <= 0.0
+            }
         };
         if wrecked {
             info!("vehicle wrecked: kind {}, health {:.0}, at {}", d.kind, d.health, tf.translation);
@@ -412,11 +661,12 @@ fn eject(riding: &mut Riding, body: &mut Visibility, p: &mut Player, ptf: &mut T
     inj.shield(2.0);
 }
 
-/// Arcade car physics. Returns nothing: damage goes into `health`.
+/// Arcade car (and bike) physics. Returns nothing: damage goes into `health`.
 #[allow(clippy::too_many_arguments)]
 fn drive_car(
     d: &mut Driven,
     tf: &mut Transform,
+    h: &Handling,
     throttle: f32,
     steer: f32,
     handbrake: bool,
@@ -434,15 +684,15 @@ fn drive_car(
     if d.grounded {
         let toward = |v: f32, target: f32, rate: f32| v + (target - v).clamp(-rate * dt, rate * dt);
         v_f = if throttle > 0.05 {
-            if v_f < -0.5 { toward(v_f, 0.0, CAR_BRAKE) } else { toward(v_f, CAR_TOP_SPEED * throttle, CAR_ACCEL) }
+            if v_f < -0.5 { toward(v_f, 0.0, h.brake) } else { toward(v_f, h.top * throttle, h.accel) }
         } else if throttle < -0.05 {
-            if v_f > 0.5 { toward(v_f, 0.0, CAR_BRAKE) } else { toward(v_f, -CAR_REVERSE, CAR_ACCEL * 0.6) }
+            if v_f > 0.5 { toward(v_f, 0.0, h.brake) } else { toward(v_f, -h.reverse, h.accel * 0.6) }
         } else {
             toward(v_f, 0.0, if handbrake { 18.0 } else { 3.0 })
         };
         v_s *= (-(if handbrake { 1.2 } else { 9.0 }) * dt).exp();
         // Turning: faster the faster you go (up to a point), backwards in reverse.
-        let rate = (v_f / 5.0).clamp(-1.0, 1.0) * (1.9 - v_f.abs() / CAR_TOP_SPEED * 0.8);
+        let rate = (v_f / 5.0).clamp(-1.0, 1.0) * (h.turn - v_f.abs() / h.top * 0.8);
         d.yaw -= steer * rate * dt * if handbrake { 1.5 } else { 1.0 };
     }
     v_y -= GRAVITY * dt;
@@ -495,9 +745,11 @@ fn drive_car(
     }
     d.health -= damage;
     tf.translation = pos;
-    // Level on the ground; nose follows the fall in the air.
+    // Level on the ground; nose follows the fall in the air. Bikes lean into turns.
     let pitch = if d.grounded { 0.0 } else { (d.vel.y / d.vel.length().max(1.0)).clamp(-0.5, 0.5) * 0.5 };
-    tf.rotation = tf.rotation.slerp(Quat::from_rotation_y(d.yaw) * Quat::from_rotation_x(pitch), (10.0 * dt).min(1.0));
+    let lean = if d.kind == RIDE_BIKE { -steer * (v_f / 12.0).clamp(0.0, 1.0) * 0.4 } else { 0.0 };
+    let want = Quat::from_rotation_y(d.yaw) * Quat::from_rotation_x(pitch) * Quat::from_rotation_z(lean);
+    tf.rotation = tf.rotation.slerp(want, (10.0 * dt).min(1.0));
 }
 
 /// Enough water beneath the entire hull, including when passing under a bridge.
@@ -675,6 +927,68 @@ fn fly_plane(d: &mut Driven, tf: &mut Transform, control: Option<(f32, Vec3)>, d
     d.speed > 3.0 && planes::crashed(city, tf)
 }
 
+/// Arcade helicopter: turns to face where the camera looks, flies forward, back and
+/// sideways, climbs and sinks. With nobody at the controls it sinks gently to the
+/// ground. Returns whether it crashed (came down much too hard).
+fn fly_heli(d: &mut Driven, tf: &mut Transform, control: Option<HeliControl>, dt: f32, city: &City) -> bool {
+    let fwd = forward(d.yaw);
+    let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+    let (want_flat, want_up) = match &control {
+        Some(c) => {
+            let turn = (c.yaw - d.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            d.yaw += turn.clamp(-HELI_TURN * dt, HELI_TURN * dt);
+            let fwd = forward(d.yaw);
+            let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+            let flat = (fwd * c.forward + right * c.side).clamp_length_max(1.0) * HELI_TOP_SPEED;
+            // On the ground it can only go up.
+            (if d.grounded && c.lift <= 0.0 { Vec3::ZERO } else { flat }, c.lift * HELI_CLIMB)
+        }
+        None => (Vec3::ZERO, if d.grounded { 0.0 } else { -6.0 }),
+    };
+    let flat = d.vel.with_y(0.0).lerp(want_flat, 1.0 - (-1.4 * dt).exp());
+    let up = d.vel.y + (want_up - d.vel.y) * (1.0 - (-3.0 * dt).exp());
+    d.vel = flat + Vec3::Y * up;
+    let mut pos = tf.translation + d.vel * dt;
+    // Buildings: the cabin and the tail.
+    let mut damage = 0.0;
+    for (back, r) in [(0.0, 2.4), (5.2, 1.0)] {
+        let c = pos - fwd * back;
+        for &(min, max) in city.boxes_near(c) {
+            if let Some((fixed, n)) = push_sphere_out_of_aabb(c, r, min, max) {
+                pos += fixed - c;
+                let into = d.vel.dot(n);
+                if into < 0.0 {
+                    damage += (-into - 8.0).max(0.0) * 4.0;
+                    d.vel -= n * into * 1.2;
+                }
+            }
+        }
+    }
+    let floor = ground_height(pos) + HELI_GEAR;
+    d.grounded = false;
+    if pos.y <= floor {
+        if d.vel.y < -13.0 {
+            return true; // came down much too hard
+        }
+        pos.y = floor;
+        d.vel.y = d.vel.y.max(0.0);
+        d.grounded = d.vel.y < 0.5;
+        if d.grounded {
+            let flat = d.vel.with_y(0.0) * (-4.0 * dt).exp();
+            d.vel = flat + Vec3::Y * d.vel.y;
+        }
+    }
+    d.health -= damage;
+    tf.translation = pos;
+    // Nose down to go forward, lean into sideways flight.
+    let (along, across) = (d.vel.dot(fwd), d.vel.dot(right));
+    let pitch = -(along * 0.012).clamp(-0.3, 0.3);
+    let roll = -(across * 0.015).clamp(-0.35, 0.35);
+    let want = Quat::from_rotation_y(d.yaw) * Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll);
+    tf.rotation = tf.rotation.slerp(want, (6.0 * dt).min(1.0));
+    false
+}
+
 /// What the ropes did to the player this frame goes (in part) to the vehicle.
 fn absorb(
     riding: Res<Riding>,
@@ -688,20 +1002,28 @@ fn absorb(
         return;
     };
     let (p, ptf) = *player;
-    let share = match d.kind { RIDE_CAR => ROPE_SHARE_CAR, RIDE_BOAT => 0.14, _ => ROPE_SHARE_PLANE };
+    let share = match d.kind {
+        RIDE_CAR => ROPE_SHARE_CAR,
+        RIDE_BIKE => ROPE_SHARE_BIKE,
+        RIDE_PLANE => ROPE_SHARE_PLANE,
+        RIDE_BOAT => 0.14,
+        _ => ROPE_SHARE_HELI,
+    };
     let dv = p.vel - ride.vel;
     let dx = ptf.translation - ride.pos;
     d.vel += dv * share;
     if d.kind == RIDE_BOAT {
-        let next=tf.translation+dx.with_y(0.0)*share;
-        if navigable(next,tf.rotation) { tf.translation=next; }
-        d.vel.y=0.0;
+        let next = tf.translation + dx.with_y(0.0) * share;
+        if navigable(next, tf.rotation) {
+            tf.translation = next;
+        }
+        d.vel.y = 0.0;
     } else {
         tf.translation += dx * share;
     }
     if d.kind == RIDE_PLANE {
         d.speed = d.vel.length();
-    } else if dv.y * share > 2.0 {
+    } else if matches!(d.kind, RIDE_CAR | RIDE_BIKE) && dv.y * share > 2.0 {
         d.grounded = false;
     }
 }
@@ -724,7 +1046,13 @@ fn damage_driven(
         if d.health <= 0.0 {
             continue;
         }
-        let k = match d.kind { RIDE_CAR => 0.1, RIDE_BOAT => 0.05, _ => 0.02 };
+        let k = match d.kind {
+            RIDE_CAR => 0.1,
+            RIDE_BIKE => 0.3,
+            RIDE_PLANE => 0.02,
+            RIDE_BOAT => 0.05,
+            _ => 0.05,
+        };
         d.vel += vel * k;
         d.health -= (impact - 8.0).max(0.0) * 2.5;
         if d.health <= 0.0 {
@@ -740,7 +1068,7 @@ fn damage_driven(
     }
 }
 
-#[derive(bevy::ecs::system::SystemParam)]
+#[derive(SystemParam)]
 struct WreckParams<'w, 's> {
     blasts: ResMut<'w, Blasts>,
     outbox: ResMut<'w, Outbox>,
@@ -750,20 +1078,28 @@ struct WreckParams<'w, 's> {
 }
 
 impl WreckParams<'_, '_> {
-    /// A stolen car comes apart; a plane blows up (for everyone, like a rocket).
+    /// A stolen car or bike comes apart; a plane or helicopter blows up (for everyone,
+    /// like a rocket).
     fn wreck(&mut self, commands: &mut Commands, e: Entity, kind: u8, at: Vec3, vel: Vec3) {
-        if kind == RIDE_CAR {
-            traffic::wreck_stolen(commands, &self.parts, &self.children, &self.debris_assets, e, vel + Vec3::Y * 7.0);
-        } else {
-            self.blasts.0.push(at);
-            self.outbox.0.push(NetEvent::Explode { rocket: planes::CRASH_BLAST, at });
-            debris::shatter(commands, &self.parts, &self.children, e, vel * 0.6, 14.0, 0.8, &mut rand::rng());
-            commands.entity(e).despawn();
+        match kind {
+            RIDE_CAR => traffic::wreck_stolen(commands, &self.parts, &self.children, &self.debris_assets, e, vel + Vec3::Y * 7.0),
+            RIDE_BIKE => {
+                debris::shatter(commands, &self.parts, &self.children, e, vel * 0.5 + Vec3::Y * 5.0, 6.0, 0.25, &mut rand::rng());
+                crate::sound::play(commands, crate::sound::Sfx::CarCrunch, Some(at), 0.8);
+                commands.entity(e).despawn();
+            }
+            _ => {
+                self.blasts.0.push(at);
+                self.outbox.0.push(NetEvent::Explode { rocket: planes::CRASH_BLAST, at });
+                debris::shatter(commands, &self.parts, &self.children, e, vel * 0.6, 14.0, 0.8, &mut rand::rng());
+                commands.entity(e).despawn();
+            }
         }
     }
 }
 
-/// Cars and planes other players took.
+/// Cars, planes and helicopters other players took.
+#[allow(clippy::too_many_arguments)]
 fn taken(
     mut commands: Commands,
     shared: Res<Shared>,
@@ -771,6 +1107,7 @@ fn taken(
     mut respawns: ResMut<CarRespawns>,
     cars: Query<(Entity, &Car)>,
     parked: Query<(Entity, &Parked)>,
+    helipads: Query<(Entity, &ParkedHeli)>,
     mut returning: ResMut<ParkedReturn>,
 ) {
     gone.0.retain(|&(what, id, _)| match what {
@@ -784,7 +1121,18 @@ fn taken(
                     commands.entity(e).despawn();
                 }
             }
-            if let Some(t) = returning.0.get_mut(id as usize) {
+            if let Some(t) = returning.planes.get_mut(id as usize) {
+                *t = PARKED_RETURN;
+            }
+            false
+        }
+        GONE_PARKED_HELI => {
+            for (e, spot) in &helipads {
+                if spot.0 as u16 == id {
+                    commands.entity(e).despawn();
+                }
+            }
+            if let Some(t) = returning.helis.get_mut(id as usize) {
                 *t = PARKED_RETURN;
             }
             false
@@ -793,9 +1141,13 @@ fn taken(
     });
 }
 
-/// Seconds until each parking spot gets a plane again (0: it has one, or should).
+/// Seconds until each parking spot (and helipad) gets its aircraft back (0: it has one,
+/// or should).
 #[derive(Resource, Default)]
-struct ParkedReturn([f32; PARKED.len()]);
+struct ParkedReturn {
+    planes: [f32; PARKED.len()],
+    helis: [f32; HELIPADS.len()],
+}
 
 /// Keeps a plane in each parking spot (a while after one is taken).
 fn park_planes(
@@ -810,7 +1162,7 @@ fn park_planes(
     };
     let dt = time.delta_secs();
     for (i, &(at, face)) in PARKED.iter().enumerate() {
-        let t = &mut returning.0[i];
+        let t = &mut returning.planes[i];
         if *t > 0.0 {
             *t -= dt;
             continue;
@@ -827,6 +1179,49 @@ fn park_planes(
             ))
             .id();
         planes::plane_visual(&mut commands, &assets, e, i as u8);
+    }
+}
+
+/// Keeps a helicopter on each helipad (a while after one is taken).
+fn park_helis(
+    mut commands: Commands,
+    time: Res<Time>,
+    assets: Option<Res<PoliceAssets>>,
+    mut returning: ResMut<ParkedReturn>,
+    parked: Query<&ParkedHeli>,
+) {
+    let Some(assets) = assets else {
+        return;
+    };
+    let dt = time.delta_secs();
+    for (i, &(at, face)) in HELIPADS.iter().enumerate() {
+        let t = &mut returning.helis[i];
+        if *t > 0.0 {
+            *t -= dt;
+            continue;
+        }
+        if parked.iter().any(|p| p.0 as usize == i) {
+            continue;
+        }
+        let e = commands
+            .spawn((
+                ParkedHeli(i as u8),
+                MapDot { color: Color::srgb(0.25, 0.55, 0.7), size: 8.0 },
+                Transform::from_translation(at + Vec3::Y * HELI_GEAR).looking_to(face, Vec3::Y),
+                Visibility::default(),
+            ))
+            .id();
+        police::civil_heli_visual(&mut commands, &assets, e, i as u8);
+    }
+}
+
+/// Shows the rider on a stolen bike while someone's on it.
+fn show_seated(riding: Res<Riding>, mut seated: Query<(&ChildOf, &mut Visibility), With<Seated>>) {
+    for (parent, mut vis) in &mut seated {
+        let want = if riding.entity() == Some(parent.parent()) { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != want {
+            *vis = want;
+        }
     }
 }
 
@@ -853,32 +1248,39 @@ fn setup_prompt(mut commands: Commands) {
 /// "G: steal car" when there's one to hand, "G: get out" when in one.
 fn prompt(
     riding: Res<Riding>,
+    grapple: Res<Grapple>,
     player: Single<&Transform, With<Player>>,
-    cars: Query<&Transform, With<Car>>,
-    parked: Query<&Transform, With<Parked>>,
-    boats: Query<&Transform, With<Boat>>,
-    driven: Query<(&Transform, &Driven)>,
+    near: Nearby,
     mut text: Single<&mut Text, With<Prompt>>,
 ) {
-    let me = player.translation;
     let want = if let Some(r) = riding.info() {
-        if r.kind == RIDE_CAR {
-            "G / Square: get out   |   W/S drive, A/D steer, Space handbrake"
-        } else if r.kind == RIDE_BOAT {
-            "G / Square: get out   |   W/S throttle, A/D steer, Space brake"
-        } else {
-            "G / Square: get out   |   W/S throttle, fly where you look"
+        match r.kind {
+            RIDE_CAR => "G / Square: get out   |   W/S drive, A/D steer, Space handbrake",
+            RIDE_BIKE => "G / Square: get off   |   W/S ride, A/D steer, Space brake",
+            RIDE_BOAT => "G / Square: get out   |   W/S throttle, A/D steer, Space brake",
+            RIDE_PLANE => "G / Square: get out   |   W/S throttle, fly where you look",
+            _ => "G / Square: get out   |   turn with the camera, W/A/S/D fly, Space up, Shift/Ctrl down",
         }
-    } else if cars.iter().any(|t| t.translation.distance(me) < CAR_REACH)
-        || driven.iter().any(|(t, d)| d.kind == RIDE_CAR && t.translation.distance(me) < CAR_REACH)
-    {
-        "G / Square: steal car"
-    } else if parked.iter().chain(driven.iter().filter(|(_, d)| d.kind == RIDE_PLANE).map(|(t, _)| t)).any(|t| t.translation.distance(me) < PLANE_REACH) {
-        "G / Square: steal plane"
-    } else if boats.iter().chain(driven.iter().filter(|(_,d)| d.kind==RIDE_BOAT).map(|(t,_)| t)).any(|t| t.translation.distance(me)<BOAT_REACH) {
-        "G / Square: drive boat"
     } else {
-        ""
+        match near.pick(player.translation, roped(&grapple)) {
+            Some(Pick::Car(_)) => "G / Square: steal car",
+            Some(Pick::Rider(_)) => "G / Square: steal bike",
+            Some(Pick::Parked(..)) => "G / Square: steal plane",
+            Some(Pick::Boat(_)) => "G / Square: drive boat",
+            Some(Pick::ParkedHeli(..)) => "G / Square: steal helicopter",
+            Some(Pick::Plane(_)) => "G / Square: hijack plane",
+            Some(Pick::PoliceHeli(_)) => "G / Square: hijack police helicopter",
+            Some(Pick::Driven(e)) => match near.driven.get(e).map(|(_, d, _)| (d.kind, d.grounded)) {
+                Ok((RIDE_CAR, _)) => "G / Square: steal car",
+                Ok((RIDE_BIKE, _)) => "G / Square: get on bike",
+                Ok((RIDE_BOAT, _)) => "G / Square: drive boat",
+                Ok((RIDE_PLANE, true)) => "G / Square: steal plane",
+                Ok((RIDE_PLANE, false)) => "G / Square: hijack plane",
+                Ok((_, true)) => "G / Square: steal helicopter",
+                _ => "G / Square: hijack helicopter",
+            },
+            None => "",
+        }
     };
     if text.0 != want {
         text.0 = want.to_string();
@@ -886,10 +1288,13 @@ fn prompt(
 }
 
 /// Other players in vehicles: draw the vehicle instead of them.
+#[allow(clippy::too_many_arguments)]
 fn remote_rides(
     mut commands: Commands,
     car_assets: Option<Res<CarAssets>>,
     plane_assets: Option<Res<PlaneAssets>>,
+    heli_assets: Option<Res<PoliceAssets>>,
+    bike_assets: Option<Res<RiderAssets>>,
     boat_assets: Option<Res<BoatFleet>>,
     remotes: Query<(Entity, &RemotePlayer, &Transform)>,
     mut visuals: Query<&mut Transform, (With<RideVisual>, Without<RemotePlayer>)>,
@@ -923,15 +1328,13 @@ fn remote_rides(
             }
             None => {
                 let visual = commands.spawn((RideVisual, Transform::from_translation(at).with_rotation(info.rot), Visibility::default())).id();
-                let ok = if info.kind == RIDE_CAR {
-                    car_assets.as_ref().is_some_and(|a| traffic::car_visual(&mut commands, a, visual, info.model, info.paint))
-                } else if info.kind == RIDE_BOAT {
-                    if let Some(a)=&boat_assets { a.visual(&mut commands,visual,info.model,info.paint); true } else { false }
-                } else if let Some(a) = &plane_assets {
-                    planes::plane_visual(&mut commands, a, visual, info.paint);
-                    true
-                } else {
-                    false
+                let ok = match info.kind {
+                    RIDE_CAR => car_assets.as_ref().is_some_and(|a| traffic::car_visual(&mut commands, a, visual, info.model, info.paint)),
+                    RIDE_PLANE => plane_assets.as_ref().map(|a| planes::plane_visual(&mut commands, a, visual, info.paint)).is_some(),
+                    RIDE_BOAT => boat_assets.as_ref().map(|a| a.visual(&mut commands, visual, info.model, info.paint)).is_some(),
+                    RIDE_BIKE => bike_assets.as_ref().map(|a| riders::bike_visual(&mut commands, a, visual, info.model, info.paint, true)).is_some(),
+                    RIDE_HELI => heli_assets.as_ref().map(|a| police::civil_heli_visual(&mut commands, a, visual, info.paint)).is_some(),
+                    _ => false,
                 };
                 if !ok {
                     commands.entity(visual).despawn();
@@ -1060,6 +1463,232 @@ pub fn debug_steal(
         9 => {
             exit.write(AppExit::Success);
             stage.0 = 11;
+        }
+        _ => {}
+    }
+}
+
+/// Autopilot test "hijack": looks at each kind of rider, takes a cyclist's bike and
+/// rides it, takes a helicopter off a helipad and flies it out over the countryside,
+/// hijacks a plane in flight, then the police helicopter. Logs what happened and saves
+/// screenshots.
+#[allow(clippy::too_many_arguments)]
+pub fn debug_hijack(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut rig: ResMut<crate::CamRig>,
+    riding: Res<Riding>,
+    spots: Res<RiderSpots>,
+    riders: Query<&Rider>,
+    flying: Query<&Transform, (Or<(With<Plane>, With<Heli>)>, Without<Player>)>,
+    planes: Query<Entity, With<Plane>>,
+    helis: Query<Entity, With<Heli>>,
+    mut infamy: ResMut<police::Infamy>,
+    driven: Query<(&Driven, &Transform), Without<Player>>,
+    mut player: Single<(&mut Player, &mut Transform)>,
+    mut body: Single<&mut Visibility, With<PlayerBody>>,
+    mut stage: Local<(u32, f32, Vec3)>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(dir) = std::env::var("GRAPPLE_AUTOPILOT") else {
+        return;
+    };
+    if std::env::var("GRAPPLE_AUTOPILOT_TEST").as_deref() != Ok("hijack") {
+        return;
+    }
+    let shot = |commands: &mut Commands, name: &str| {
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/shot_{name}.png")));
+    };
+    let look = |rig: &mut crate::CamRig, d: Vec3| {
+        rig.yaw = (-d.x).atan2(-d.z);
+        rig.pitch = -(d.y / d.length().max(0.1)).asin() * 0.8;
+    };
+    let t = time.elapsed_secs();
+    let (ref mut p, ref mut ptf) = *player;
+    let ride = || riding.entity().and_then(|e| driven.get(e).ok());
+    let nearest_rider = |kind: u8, from: Vec3| {
+        spots.0.iter().filter(|(e, ..)| riders.get(*e).is_ok_and(|r| r.kind == kind)).min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from))).copied()
+    };
+    keys.release(KeyCode::KeyG);
+    let since = t - stage.1;
+    let next = |stage: &mut (u32, f32, Vec3)| {
+        stage.0 += 1;
+        stage.1 = t;
+    };
+    match stage.0 {
+        // Look at someone on the track, a skier and someone on the lift.
+        0 | 2 | 4 if since > 2.5 || (stage.0 == 0 && t > 4.0) => {
+            let kind = [riders::TRACK, riders::SKI, riders::LIFT][stage.0 as usize / 2];
+            match nearest_rider(kind, Vec3::ZERO) {
+                Some((_, at, vel)) => {
+                    let side = vel.with_y(0.0).normalize_or(Vec3::X).cross(Vec3::Y);
+                    ptf.translation = at + side * 9.0 + vel * 0.6 + Vec3::Y * 2.0;
+                    p.vel = Vec3::ZERO;
+                    info!("hijack test: {} riders of kind {kind}; looking at one at {at}", spots.0.iter().filter(|s| riders.get(s.0).is_ok_and(|r| r.kind == kind)).count());
+                    stage.2 = at;
+                }
+                None => info!("hijack test: nobody of kind {kind} about"),
+            }
+            next(&mut stage);
+        }
+        1 | 3 | 5 => {
+            // Hang beside them (out of the way of the camera) and watch.
+            p.vel = Vec3::ZERO;
+            **body = Visibility::Hidden;
+            let kind = [riders::TRACK, riders::SKI, riders::LIFT][stage.0 as usize / 2];
+            if let Some((_, at, vel)) = nearest_rider(kind, stage.2) {
+                let side = vel.with_y(0.0).normalize_or(Vec3::X).cross(Vec3::Y);
+                ptf.translation = at + side * 7.0 + Vec3::Y * 3.0;
+                look(&mut rig, at - ptf.translation);
+                stage.2 = at;
+            }
+            if since > 1.0 {
+                shot(&mut commands, ["track", "ski", "lift"][stage.0 as usize / 2]);
+                next(&mut stage);
+            }
+        }
+        // A cyclist: take their bike.
+        6 if since > 1.0 => {
+            **body = Visibility::Inherited;
+            let Some((_, at, vel)) = nearest_rider(riders::CITY, Vec3::ZERO) else {
+                info!("hijack test: no cyclists");
+                stage.0 = 99;
+                return;
+            };
+            let side = vel.with_y(0.0).normalize_or(Vec3::X).cross(Vec3::Y);
+            ptf.translation = at + side * 1.6 + vel * 0.05;
+            p.vel = vel;
+            look(&mut rig, vel.with_y(0.0).normalize_or(Vec3::X) * 5.0 - side * 3.0);
+            shot(&mut commands, "cyclist");
+            keys.press(KeyCode::KeyG);
+            next(&mut stage);
+        }
+        7 if since > 0.3 => {
+            info!("hijack test: on a bike: {}", ride().is_some_and(|(d, _)| d.kind == RIDE_BIKE));
+            stage.2 = ride().map_or(Vec3::ZERO, |(_, tf)| tf.translation);
+            keys.press(KeyCode::KeyW);
+            next(&mut stage);
+        }
+        8 if since > 2.5 => {
+            if let Some((d, tf)) = ride() {
+                rig.yaw = yaw_of(tf.rotation);
+                rig.pitch = -0.2;
+                info!("hijack test: rode {:.0} m, now {:.1} m/s, health {:.0}", tf.translation.distance(stage.2), d.vel.length(), d.health);
+            }
+            shot(&mut commands, "bike");
+            keys.release(KeyCode::KeyW);
+            keys.press(KeyCode::KeyG);
+            next(&mut stage);
+        }
+        // A helicopter off a helipad, and out over the countryside.
+        9 if since > 0.5 => {
+            info!("hijack test: off the bike: {}", riding.0.is_none());
+            let (at, _) = HELIPADS[0];
+            ptf.translation = at + Vec3::new(0.0, 1.0, -4.0);
+            p.vel = Vec3::ZERO;
+            next(&mut stage);
+        }
+        10 if since > 1.0 => {
+            keys.press(KeyCode::KeyG);
+            next(&mut stage);
+        }
+        11 => {
+            info!("hijack test: in a helicopter: {}", ride().is_some_and(|(d, _)| d.kind == RIDE_HELI));
+            keys.press(KeyCode::Space);
+            rig.yaw = yaw_of(Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::X));
+            rig.pitch = -0.25;
+            next(&mut stage);
+        }
+        12 if since > 3.0 => {
+            keys.release(KeyCode::Space);
+            keys.press(KeyCode::KeyW);
+            if let Some((_, tf)) = ride() {
+                info!("hijack test: helicopter up to {:.0} m", tf.translation.y);
+            }
+            next(&mut stage);
+        }
+        13 if since > 8.0 => {
+            if let Some((d, tf)) = ride() {
+                info!("hijack test: helicopter at {} ({:.0} m/s, health {:.0}), in the city: {}", tf.translation, d.vel.length(), d.health, crate::regions::in_city(tf.translation.xz()));
+            } else {
+                info!("hijack test: not in the helicopter any more (crashed?)");
+            }
+            shot(&mut commands, "heli");
+            keys.release(KeyCode::KeyW);
+            keys.press(KeyCode::KeyG);
+            next(&mut stage);
+        }
+        // A plane in flight.
+        14 if since > 0.5 => {
+            let plane = planes.iter().filter_map(|e| flying.get(e).ok()).find(|tf| tf.translation.y > 40.0).or_else(|| planes.iter().filter_map(|e| flying.get(e).ok()).next());
+            let Some(tf) = plane else {
+                info!("hijack test: no planes flying");
+                stage.0 = 16;
+                return;
+            };
+            ptf.translation = tf.translation + tf.rotation * Vec3::new(9.0, 0.0, 0.0);
+            p.vel = tf.rotation * Vec3::NEG_Z * 30.0;
+            stage.2 = tf.translation;
+            keys.press(KeyCode::KeyG);
+            next(&mut stage);
+        }
+        15 if since > 0.3 => {
+            match ride() {
+                Some((d, tf)) => {
+                    info!("hijack test: hijacked a plane: {} at {:.0} m, {:.0} m/s, grounded {}", d.kind == RIDE_PLANE, tf.translation.y, d.speed, d.grounded);
+                    rig.yaw = yaw_of(tf.rotation);
+                    rig.pitch = -0.1;
+                }
+                None => info!("hijack test: didn't get the plane"),
+            }
+            shot(&mut commands, "hijack");
+            next(&mut stage);
+        }
+        // The police helicopter.
+        16 if since > 2.0 => {
+            if riding.0.is_some() {
+                keys.press(KeyCode::KeyG);
+            }
+            ptf.translation = Vec3::new(10.0, 2.0, 10.0);
+            p.vel = Vec3::ZERO;
+            infamy.crime(5.99);
+            next(&mut stage);
+        }
+        17 => {
+            p.vel = Vec3::ZERO;
+            let Some(tf) = helis.iter().find_map(|e| flying.get(e).ok()) else {
+                if since > 20.0 {
+                    info!("hijack test: the police helicopter never came");
+                    stage.0 = 99;
+                }
+                return;
+            };
+            if since > 3.0 {
+                info!("hijack test: police helicopter at {}", tf.translation);
+                ptf.translation = tf.translation + Vec3::new(4.0, 0.0, 0.0);
+                keys.press(KeyCode::KeyG);
+                next(&mut stage);
+            }
+        }
+        18 if since > 0.3 => {
+            info!(
+                "hijack test: in the police helicopter: {}; police helicopters left {}",
+                ride().is_some_and(|(d, _)| d.kind == RIDE_HELI && d.paint == POLICE_PAINT),
+                helis.iter().count()
+            );
+            shot(&mut commands, "police");
+            stage.0 = 99;
+        }
+        99 => {
+            stage.0 = 100;
+            stage.1 = t;
+        }
+        100 if since > 1.0 => {
+            exit.write(AppExit::Success);
+            stage.0 = 101;
         }
         _ => {}
     }

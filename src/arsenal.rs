@@ -485,6 +485,8 @@ pub(crate) struct Targets<'w, 's> {
     struck: ResMut<'w, crate::police::Struck>,
     impacts: ResMut<'w, Impacts>,
     cuts: ResMut<'w, Cuts>,
+    riders: Res<'w, crate::riders::RiderSpots>,
+    rider_hits: ResMut<'w, crate::riders::RiderHits>,
     peds: Query<'w, 's, (Entity, &'static mut Pedestrian, &'static Transform), Without<Player>>,
     cops: Query<'w, 's, &'static Transform, (With<Cop>, Without<Player>, Without<Pedestrian>)>,
     remotes: Query<'w, 's, &'static Transform, (With<RemotePlayer>, Without<Player>, Without<Pedestrian>, Without<Cop>)>,
@@ -497,6 +499,8 @@ enum Target {
     Wall,
     Ground,
     Person(Entity),
+    /// Someone on a bike, skis or the ski lift (see riders.rs).
+    Rider(Entity),
     Car(Entity),
     Cop(Vec3),
     /// Another player: they work out their own injuries.
@@ -507,7 +511,7 @@ enum Target {
 
 impl Target {
     fn is_flesh(self) -> bool {
-        matches!(self, Target::Person(_) | Target::Cop(_) | Target::Them | Target::Me)
+        matches!(self, Target::Person(_) | Target::Rider(_) | Target::Cop(_) | Target::Them | Target::Me)
     }
 }
 
@@ -552,6 +556,9 @@ impl Targets<'_, '_> {
         for (e, _, tf) in &self.peds {
             sphere(&mut best, tf.translation, 0.5, Target::Person(e));
         }
+        for &(e, at, _) in &self.riders.0 {
+            sphere(&mut best, at, crate::riders::BODY_RADIUS, Target::Rider(e));
+        }
         if owner.is_none() {
             for tf in &self.cops {
                 let c = tf.translation + Vec3::Y * 0.9;
@@ -581,6 +588,11 @@ impl Targets<'_, '_> {
                         self.knocked.0 += 1;
                     }
                 }
+            }
+            Target::Rider(e) => {
+                // As hard as it would hit someone on foot: hard enough and they come apart.
+                let fling = if hit >= 30.0 { dir * (hit + 1.0) + Vec3::Y * 3.0 } else { dir * push + Vec3::Y * (2.0 + push * 0.3) };
+                self.rider_hits.0.push(crate::riders::RiderHit { rider: e, fling, ours: owner.is_none(), stolen: false });
             }
             Target::Car(e) => self.car_hits.0.push((e, car, dir * push * 2.0)),
             Target::Cop(c) => self.struck.0.push((c, dir * push * 1.5 + Vec3::Y * 5.0)),
@@ -651,6 +663,11 @@ fn resolve_saber(commands: &mut Commands, arms: &ArmsAssets, t: &mut Targets, fr
     let people: Vec<Entity> = t.peds.iter().filter(|(_, _, tf)| within(tf.translation, 0.4)).map(|(e, _, _)| e).collect();
     for e in people {
         t.strike(Target::Person(e), dir, 45.0, 0.0, 0.0, 9.0, owner);
+        hit_any = true;
+    }
+    let riders: Vec<Entity> = t.riders.0.iter().filter(|(_, at, _)| within(*at, 0.4)).map(|(e, ..)| *e).collect();
+    for e in riders {
+        t.strike(Target::Rider(e), dir, 45.0, 0.0, 0.0, 9.0, owner);
         hit_any = true;
     }
     let cars: Vec<Entity> = t

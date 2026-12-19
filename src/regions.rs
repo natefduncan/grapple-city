@@ -48,12 +48,29 @@ pub const PARKED_PLANES: [(Vec3, Vec3); 6] = [
     (Vec3::new(565.0, 0.0, 100.0), Vec3::X),
 ];
 
+/// Helipads beside the stands: where each one is, and the way its helicopter faces.
+pub const HELIPADS: [(Vec3, Vec3); 3] = [
+    (Vec3::new(585.0, 0.0, 134.0), Vec3::X),
+    (Vec3::new(617.0, 0.0, 134.0), Vec3::X),
+    (Vec3::new(649.0, 0.0, 134.0), Vec3::X),
+];
+
+/// How many chairs hang on the ski lift, and where chair `i` starts its loop.
+pub(crate) const LIFT_CHAIRS: usize = 12;
+pub(crate) fn lift_phase(i: usize) -> f32 {
+    i as f32 * 2.08 / LIFT_CHAIRS as f32
+}
+
+/// Whether a chair at `phase` is on its way up the mountain (the side people ride).
+pub(crate) fn lift_going_up(phase: f32, time: f32) -> bool {
+    (time * 0.011 + phase).rem_euclid(2.08) < 1.0
+}
+
 pub struct RegionsPlugin;
 
 impl Plugin for RegionsPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_landscape.after(crate::city::setup_city))
-            .add_systems(Update, animate_bikes.before(crate::simulate))
             .add_systems(Update, replenish_boats.before(animate_boats))
             .add_systems(Update, animate_wakes.after(crate::simulate))
             .add_systems(Update, debug_regions.after(crate::update_camera))
@@ -129,7 +146,7 @@ fn track_coordinates(p: Vec2) -> (f32, f32) {
     ((local.length() - track_radius(angle)).abs() * 126.0, angle)
 }
 
-fn track_point(angle: f32) -> Vec2 {
+pub(crate) fn track_point(angle: f32) -> Vec2 {
     TRACK + Vec2::from_angle(angle) * TRACK_RADII * track_radius(angle)
 }
 
@@ -321,7 +338,7 @@ fn spawn_mesh(
     }
 }
 
-fn triangle(mesh: &mut CityMesh, a: Vec3, b: Vec3, c: Vec3, color: Vec3) {
+pub(crate) fn triangle(mesh: &mut CityMesh, a: Vec3, b: Vec3, c: Vec3, color: Vec3) {
     let n = (b - a).cross(c - a).normalize_or(Vec3::Y);
     mesh.triangle([a, b, c], n, [color * face_shade(n); 3]);
 }
@@ -466,6 +483,19 @@ fn build_canal(m: &mut CityMesh, city: &mut City) {
 
 fn build_airport(m: &mut CityMesh, city: &mut City) {
     m.flat(425.0, -150.0, 995.0, 150.0, 0.025, CONCRETE);
+    // Helipads: a yellow ring and an H.
+    for (p, _) in HELIPADS {
+        let yellow = Vec3::new(0.95, 0.72, 0.1);
+        m.flat(p.x - 9.0, p.z - 9.0, p.x + 9.0, p.z + 9.0, 0.03, ASPHALT);
+        for k in 0..24 {
+            let a = TAU * k as f32 / 24.0;
+            let c = p + Vec3::new(a.cos(), 0.0, a.sin()) * 7.0;
+            m.flat(c.x - 0.6, c.z - 0.6, c.x + 0.6, c.z + 0.6, 0.045, yellow);
+        }
+        m.flat(p.x - 2.5, p.z - 3.0, p.x - 1.7, p.z + 3.0, 0.05, WHITE);
+        m.flat(p.x + 1.7, p.z - 3.0, p.x + 2.5, p.z + 3.0, 0.05, WHITE);
+        m.flat(p.x - 1.7, p.z - 0.4, p.x + 1.7, p.z + 0.4, 0.05, WHITE);
+    }
     for x in [720.0, 900.0] {
         m.flat(x - 19.0, -260.0, x + 19.0, 260.0, 0.04, ASPHALT);
         for side in [-1.0, 1.0] {
@@ -702,8 +732,8 @@ fn build_woodlands(
     }
 }
 
-const LIFT_BASE: Vec2 = Vec2::new(-510.0, -400.0);
-const LIFT_TOP: Vec2 = Vec2::new(-600.0, -735.0);
+pub(crate) const LIFT_BASE: Vec2 = Vec2::new(-510.0, -400.0);
+pub(crate) const LIFT_TOP: Vec2 = Vec2::new(-600.0, -735.0);
 
 fn lift_point(t: f32) -> Vec3 {
     let p = LIFT_BASE.lerp(LIFT_TOP, t);
@@ -754,7 +784,7 @@ fn chalet(m: &mut CityMesh, city: &mut City, p: Vec2, w: f32, d: f32) {
     }
 }
 
-fn line_box(m: &mut CityMesh, a: Vec3, b: Vec3, width: f32, color: Vec3) {
+pub(crate) fn line_box(m: &mut CityMesh, a: Vec3, b: Vec3, width: f32, color: Vec3) {
     let side = (b - a).cross(Vec3::Y).normalize_or(Vec3::X) * width * 0.5;
     let up = (b - a).cross(side).normalize_or(Vec3::Y) * width * 0.5;
     for (lo, hi) in [
@@ -1430,133 +1460,11 @@ pub(crate) fn water_depth(p: Vec2) -> f32 {
 }
 
 #[derive(Component)]
-struct Bike {
-    phase: f32,
-    speed: f32,
-    lane: f32,
-}
-
-fn bike_position(bike: &Bike, t: f32) -> Vec3 {
-    let angle = t * bike.speed + bike.phase;
-    let center = track_point(angle);
-    let side = (track_point(angle + 0.01) - center).normalize().perp();
-    let p = center + side * bike.lane;
-    let mut air: f32 = 0.0;
-    for (crest, height) in [(0.2, 2.0), (1.55, 3.0), (3.0, 1.5), (4.6, 2.6), (5.1, 1.1)] {
-        let after = (angle - crest).rem_euclid(TAU);
-        if after < 0.26 {
-            air = air.max((after / 0.26 * std::f32::consts::PI).sin() * height);
-        }
-    }
-    Vec3::new(p.x, terrain_height(p) + 0.6 + air, p.y)
-}
-
-fn animate_bikes(shared: Res<Shared>, mut bikes: Query<(&Bike, &mut Transform)>) {
-    for (bike, mut tf) in &mut bikes {
-        let t = shared.world_age;
-        let p = bike_position(bike, t);
-        let dir = bike_position(bike, t + 0.05) - bike_position(bike, t - 0.05);
-        *tf = Transform::from_translation(p).looking_to(dir, Vec3::Y);
-    }
-}
-
-fn bike_mesh(color: Vec3) -> CityMesh {
-    let mut m = CityMesh::default();
-    for z in [-1.0, 1.0] {
-        for i in 0..12 {
-            let a = TAU * i as f32 / 12.0;
-            let b = TAU * (i + 1) as f32 / 12.0;
-            let p = |r: f32, angle: f32, x: f32| Vec3::new(x, angle.cos() * r, z + angle.sin() * r);
-            let tire = Vec3::splat(0.08);
-            m.quad(
-                [
-                    p(0.58, a, -0.16),
-                    p(0.58, b, -0.16),
-                    p(0.58, b, 0.16),
-                    p(0.58, a, 0.16),
-                ],
-                Vec3::new(0.0, a.cos(), a.sin()),
-                [tire; 4],
-            );
-            triangle(
-                &mut m,
-                p(0.58, a, -0.16),
-                p(0.0, a, -0.16),
-                p(0.58, b, -0.16),
-                tire,
-            );
-            triangle(
-                &mut m,
-                p(0.58, b, 0.16),
-                p(0.0, a, 0.16),
-                p(0.58, a, 0.16),
-                tire,
-            );
-        }
-    }
-    m.cuboid(
-        Vec3::new(-0.30, 0.35, -0.65),
-        Vec3::new(0.30, 0.88, 0.8),
-        color,
-    );
-    m.cuboid(
-        Vec3::new(-0.24, 0.88, 0.05),
-        Vec3::new(0.24, 1.0, 0.75),
-        Vec3::splat(0.12),
-    );
-    line_box(
-        &mut m,
-        Vec3::new(0.0, 0.0, -1.0),
-        Vec3::new(0.0, 1.25, -0.5),
-        0.12,
-        CONCRETE,
-    );
-    m.cuboid(
-        Vec3::new(-0.5, 1.2, -0.55),
-        Vec3::new(0.5, 1.32, -0.43),
-        Vec3::splat(0.15),
-    );
-    // Helmet and rider crouched over the handlebars.
-    m.cuboid(
-        Vec3::new(-0.3, 1.0, -0.14),
-        Vec3::new(0.3, 1.76, 0.31),
-        color,
-    );
-    m.cuboid(
-        Vec3::new(-0.29, 1.76, -0.4),
-        Vec3::new(0.29, 2.26, 0.13),
-        WHITE,
-    );
-    m.cuboid(
-        Vec3::new(-0.26, 1.88, -0.43),
-        Vec3::new(0.26, 2.12, -0.38),
-        BLUE,
-    );
-    for sign in [-1.0, 1.0] {
-        line_box(
-            &mut m,
-            Vec3::new(sign * 0.29, 1.64, -0.1),
-            Vec3::new(sign * 0.43, 1.26, -0.5),
-            0.19,
-            color,
-        );
-        line_box(
-            &mut m,
-            Vec3::new(sign * 0.25, 1.1, 0.1),
-            Vec3::new(sign * 0.36, 0.45, 0.5),
-            0.27,
-            Vec3::splat(0.15),
-        );
-    }
-    m
-}
-
-#[derive(Component)]
 struct Lift {
     phase: f32,
 }
 
-fn lift_transform(phase: f32, time: f32) -> Transform {
+pub(crate) fn lift_transform(phase: f32, time: f32) -> Transform {
     const TURN: f32 = 0.04;
     let cycle = (time * 0.011 + phase).rem_euclid(2.0 + 2.0 * TURN);
     let (along, offset) = if cycle < 1.0 {
@@ -1678,20 +1586,6 @@ fn setup_landscape(
         Vec3::new(0.85, 0.67, 0.16),
         Vec3::new(0.16, 0.65, 0.44),
     ];
-    for i in 0..4 {
-        let color = colors[i];
-        let bike = Bike {
-            phase: i as f32 * TAU / 4.0,
-            speed: 0.13 + i as f32 * 0.006,
-            lane: -3.0 + i as f32 * 2.0,
-        };
-        commands.spawn((
-            Mesh3d(meshes.add(bike_mesh(color).into_mesh())),
-            MeshMaterial3d(mats.plain()),
-            Transform::from_translation(bike_position(&bike, 0.0)),
-            bike,
-        ));
-    }
     let fleet = create_fleet(&mut meshes, &mats, colors);
     for id in 0..fleet.spots.len() {
         fleet.spawn(&mut commands, id as u16, 0.0);
@@ -1714,8 +1608,8 @@ fn setup_landscape(
         BLUE,
     );
     let chair = meshes.add(chair.into_mesh());
-    for i in 0..12 {
-        let phase = i as f32 * 2.08 / 12.0;
+    for i in 0..LIFT_CHAIRS {
+        let phase = lift_phase(i);
         commands.spawn((
             Mesh3d(chair.clone()),
             MeshMaterial3d(mats.plain()),

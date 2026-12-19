@@ -157,6 +157,13 @@ pub const GONE_PARKED: u8 = 5;
 pub const GONE_TREE: u8 = 6;
 /// A player took a boat from the shared fleet.
 pub const GONE_BOAT: u8 = 7;
+/// A rider came off (id: riders::Rider::id), leaving their bike; or someone took it.
+pub const GONE_RIDER: u8 = 8;
+pub const GONE_RIDER_TAKEN: u8 = 9;
+/// Someone took over one of the host's planes in flight (id: the plane's).
+pub const GONE_HIJACKED: u8 = 11;
+/// Someone took the helicopter off a helipad (id: its pad).
+pub const GONE_PARKED_HELI: u8 = 12;
 
 /// The host's records of birds, planes and police, waiting to go out: (tag, bytes).
 /// Each module decides how often to send its own.

@@ -25,6 +25,7 @@ use rand::Rng;
 
 use crate::{
     city::{raycast, City},
+    regions::in_city,
     debris::{self, DebrisAssets, MeshParts},
     injury::Injuries,
     minimap::MapDot,
@@ -40,7 +41,7 @@ use crate::{
 /// Infamy for each crime (a star per whole point).
 pub const CRIME_ROCKET: f32 = 0.2;
 pub const CRIME_STEAL: f32 = 0.6;
-const CRIME_KNOCK: f32 = 0.06;
+pub(crate) const CRIME_KNOCK: f32 = 0.06;
 const CRIME_SPLAT: f32 = 0.3;
 const CRIME_WRECK: f32 = 0.3;
 const MAX_HEAT: f32 = 5.99;
@@ -143,9 +144,10 @@ struct Rotor(f32);
 #[derive(Component)]
 struct Siren(bool);
 
-/// On a helicopter model: find its rotors and sirens once it has spawned.
+/// On a helicopter model: find its rotors and sirens once it has spawned. A civilian
+/// one (see vehicles.rs) has this paint instead of the navy, and no sirens.
 #[derive(Component)]
-struct HeliModel;
+struct HeliModel(Option<Handle<StandardMaterial>>);
 
 /// The tiger's clips, in `PoliceAssets::nodes` order.
 const CLIPS: [&str; 4] = ["Run", "Aim", "Fire", "Flail"];
@@ -158,7 +160,7 @@ const FIRE_FOR: f32 = 0.47;
 
 /// The tiger cop and the helicopter: assets/police/*.glb, made in art/police.blend.
 #[derive(Resource)]
-struct PoliceAssets {
+pub(crate) struct PoliceAssets {
     tiger_gltf: Handle<bevy::gltf::Gltf>,
     tiger: Handle<WorldAsset>,
     heli: Handle<WorldAsset>,
@@ -166,6 +168,8 @@ struct PoliceAssets {
     nodes: Vec<AnimationNodeIndex>,
     red: Handle<StandardMaterial>,
     blue: Handle<StandardMaterial>,
+    /// Civilian helicopters' paint jobs.
+    civil: Vec<Handle<StandardMaterial>>,
 }
 
 /// On a tiger's animation player: whose it is (a Cop, or another player's Puppet) and
@@ -221,6 +225,9 @@ fn setup_police(mut commands: Commands, assets_server: Res<AssetServer>, mut mat
     };
     let red = light(LinearRgba::rgb(1.0, 0.05, 0.05), &mut materials);
     let blue = light(LinearRgba::rgb(0.1, 0.2, 1.0), &mut materials);
+    let civil = [Color::srgb(0.8, 0.12, 0.1), Color::srgb(0.95, 0.6, 0.08), Color::srgb(0.15, 0.5, 0.3), Color::srgb(0.1, 0.55, 0.75)]
+        .map(|c| materials.add(StandardMaterial { base_color: c, perceptual_roughness: 0.4, ..default() }))
+        .to_vec();
     commands.insert_resource(PoliceAssets {
         tiger_gltf: assets_server.load("police/tiger.glb"),
         tiger: assets_server.load(GltfAssetLabel::Scene(0).from_asset("police/tiger.glb")),
@@ -229,6 +236,7 @@ fn setup_police(mut commands: Commands, assets_server: Res<AssetServer>, mut mat
         nodes: Vec::new(),
         red,
         blue,
+        civil,
     });
 }
 
@@ -244,7 +252,21 @@ fn cop_visual(commands: &mut Commands, a: &PoliceAssets, parent: Entity, look: u
 /// The helicopter: navy and white, spinning rotors, flashing lights. Facing -Z.
 fn heli_visual(commands: &mut Commands, a: &PoliceAssets, parent: Entity) {
     commands.entity(parent).with_children(|b| {
-        b.spawn((WorldAssetRoot(a.heli.clone()), Transform::default(), HeliModel));
+        b.spawn((WorldAssetRoot(a.heli.clone()), Transform::default(), HeliModel(None)));
+    });
+}
+
+/// Paint for `civil_heli_visual` that makes it the police helicopter (one stolen from them).
+pub(crate) const POLICE_PAINT: u8 = 255;
+/// The bottom of a helicopter's skids, below its origin.
+pub(crate) const HELI_GEAR: f32 = 1.5;
+
+/// A helicopter for the airport (see vehicles.rs): the police model in civilian colours
+/// (`paint` picks them), or the police helicopter itself for POLICE_PAINT.
+pub(crate) fn civil_heli_visual(commands: &mut Commands, a: &PoliceAssets, parent: Entity, paint: u8) {
+    let civil = (paint != POLICE_PAINT).then(|| a.civil[paint as usize % a.civil.len()].clone());
+    commands.entity(parent).with_children(|b| {
+        b.spawn((WorldAssetRoot(a.heli.clone()), Transform::default(), HeliModel(civil)));
     });
 }
 
@@ -252,13 +274,35 @@ fn heli_visual(commands: &mut Commands, a: &PoliceAssets, parent: Entity) {
 fn rig_heli(
     ready: On<bevy::world_serialization::WorldInstanceReady>,
     mut commands: Commands,
-    models: Query<(), With<HeliModel>>,
+    models: Query<&HeliModel>,
     assets: Res<PoliceAssets>,
     children: Query<&Children>,
     names: Query<&Name>,
-    mut meshes: Query<&mut MeshMaterial3d<StandardMaterial>>,
+    mut meshes: Query<(&mut MeshMaterial3d<StandardMaterial>, Option<&bevy::gltf::GltfMaterialName>)>,
 ) {
-    if models.get(ready.entity).is_err() {
+    let Ok(model) = models.get(ready.entity) else {
+        return;
+    };
+    if let Some(paint) = &model.0 {
+        for e in children.iter_descendants(ready.entity) {
+            if let Ok((mut mat, Some(name))) = meshes.get_mut(e)
+                && name.0 == "Heli_Navy"
+            {
+                mat.0 = paint.clone();
+            }
+            match names.get(e).map(|n| n.as_str()) {
+                Ok("SirenRed" | "SirenBlue" | "LightBar") => {
+                    commands.entity(e).insert(Visibility::Hidden);
+                }
+                Ok("MainRotor") => {
+                    commands.entity(e).insert(Rotor(22.0));
+                }
+                Ok("TailRotor") => {
+                    commands.entity(e).insert(Rotor(30.0));
+                }
+                _ => {}
+            }
+        }
         return;
     }
     for e in children.iter_descendants(ready.entity) {
@@ -276,7 +320,7 @@ fn rig_heli(
                 let red = name.as_str() == "SirenRed";
                 commands.entity(e).try_insert(Siren(red));
                 for m in children.iter_descendants(e) {
-                    if let Ok(mut mat) = meshes.get_mut(m) {
+                    if let Ok((mut mat, _)) = meshes.get_mut(m) {
                         mat.0 = if red { assets.red.clone() } else { assets.blue.clone() };
                     }
                 }
@@ -606,13 +650,29 @@ fn fly_heli(
                 let rocket = weapons::fire_npc(&mut commands, &fx, &mut launcher, &mut outbox, from, dir);
                 blame.rockets.insert(rocket, from);
             }
-            // Hold height a little above you; keep some distance.
-            let height = (target.y + 14.0).clamp(HELI_HEIGHT * 0.7, 90.0);
+            // Hold height a little above you (and the hills); keep some distance.
+            let floor = ground_height(pos).max(0.0) + HELI_HEIGHT * 0.7;
+            let height = (target.y + 14.0).max(floor).min(floor.max(target.y) + 90.0);
             let mut w = Vec3::Y * (height - pos.y).clamp(-5.0, 5.0);
             if dist < 30.0 {
                 w -= to.with_y(0.0).normalize_or_zero() * 6.0;
             }
             w
+        } else if !in_city(target.xz()) || !in_city(pos.xz()) {
+            // Out past the city limits there are no streets to follow: straight for you,
+            // over the hills, and quicker.
+            h.waypoint = None;
+            let flat = (target - pos).with_y(0.0);
+            if flat.length() > 1.0 {
+                h.yaw = (-flat.x).atan2(-flat.z);
+            }
+            let mut height = target.y.max(0.0) + HELI_HEIGHT;
+            for d in [0.0, 20.0, 45.0] {
+                let ahead = pos + flat.normalize_or_zero() * d;
+                height = height.max(ground_height(ahead).max(0.0) + HELI_HEIGHT);
+            }
+            let climb = (height - pos.y).clamp(-8.0, 10.0);
+            flat.normalize_or_zero() * HELI_SPEED * 2.2 + Vec3::Y * climb
         } else {
             let here = node_near(pos);
             let wp = match h.waypoint {

@@ -950,6 +950,7 @@ pub(crate) fn drive_cars(
     mut hits: ResMut<CarHits>,
     mut respawns: ResMut<CarRespawns>,
     shared: Res<Shared>,
+    cyclists: Res<crate::riders::RoadUsers>,
 ) {
     let dt = time.delta_secs().min(0.1);
 
@@ -966,6 +967,7 @@ pub(crate) fn drive_cars(
     if player.translation.y < 4.0 {
         obstacles.push((player.translation, 0.9, false));
     }
+    obstacles.extend(cyclists.0.iter().map(|&p| (p, 1.0, false)));
 
     colliders.0.clear();
     for (entity, mut car, mut tf) in &mut cars {

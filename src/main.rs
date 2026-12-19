@@ -9,7 +9,8 @@
 //!   Left mouse   fire the grappling hook at the crosshair; hold to stay attached, release to let go
 //!   Right mouse  reel the rope in while attached
 //!   V / mouse back button  second web, the same as the first; hold to keep it (see web2.rs)
-//!   G            get into (steal) a car or plane, or get out (see vehicles.rs)
+//!   G            get into (steal) a car, bike, plane or helicopter, even one in flight,
+//!                or get out (see vehicles.rs)
 //!   W A S D      run on the ground, steer in the air, pump your swing while attached
 //!   Shift        sprint on the ground
 //!   Space        jump; on a wall, wall jump
@@ -81,6 +82,7 @@ mod weapons;
 mod wire;
 mod world;
 mod regions;
+mod riders;
 
 use city::{raycast, City};
 
@@ -204,6 +206,7 @@ fn main() {
             arsenal::ArsenalPlugin,
             regions::RegionsPlugin,
             glide::GlidePlugin,
+            riders::RidersPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -243,6 +246,7 @@ fn main() {
         .add_systems(Update, tow::debug_tow.after(grapple_input).before(tow::track))
         .add_systems(Update, planes::debug_planes.after(grapple_input).before(tow::track))
         .add_systems(Update, vehicles::debug_steal.before(grapple_input))
+        .add_systems(Update, vehicles::debug_hijack.before(grapple_input))
         .add_systems(Update, police::debug_police)
         .add_systems(Update, ground::debug_crater.before(grapple_input))
         .add_systems(Update, debug_autopilot.before(grapple_input))
@@ -673,9 +677,9 @@ struct SpeedText;
 struct HelpText;
 
 const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-     RMB: reel / aim | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: attack (hold/release bow) | Tab (hold): weapon wheel | Scroll: sniper zoom | G: drive car/plane/boat | R: respawn | T: talk | M: mute | F11: fullscreen\n\
+     RMB: reel / aim | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: attack (hold/release bow) | Tab (hold): weapon wheel | Scroll: sniper zoom | G: steal/hijack a car, bike, plane, helicopter or boat | R: respawn | T: talk | M: mute | F11: fullscreen\n\
      Controller: L stick move | R stick look | R2 grapple | L2 second web | Circle reel | X jump | L1/L3 sprint | \
-     R1 attack | R3 weapon wheel | Square drive car/plane/boat | Triangle respawn | Options menu\n\
+     R1 attack | R3 weapon wheel | Square steal or hijack a vehicle | Triangle respawn | Options menu\n\
      Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister\n\
      In the air: Z glider (look to steer, down to dive, up to flare) | X parachute (WASD to drift) | again to stow | L3: glider, parachute, stow";
 const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
@@ -1656,6 +1660,8 @@ fn update_camera(
         + (speed / MAX_SPEED).min(1.0) * 6.0
         + match riding.info().map(|r| r.kind) {
             Some(vehicles::RIDE_CAR | vehicles::RIDE_BOAT) => 4.0,
+            Some(vehicles::RIDE_BIKE) => 1.5,
+            Some(vehicles::RIDE_HELI) => 10.0,
             Some(_) => 16.0,
             None => 0.0,
         };

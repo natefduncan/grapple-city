@@ -26,7 +26,7 @@ use crate::{
     traffic::{CarBox, CarColliders, CarHits},
     weapons::Blasts,
     wire::{Reader, Writer},
-    world::{Extras, GoneIn, Mirror, Shared, GONE_PLANE, TAG_PLANE},
+    world::{Extras, GoneIn, Mirror, Shared, GONE_HIJACKED, GONE_PLANE, TAG_PLANE},
     BLOCKS, BLOCK_SIZE,
 };
 
@@ -87,6 +87,19 @@ pub(crate) struct PlaneAssets {
 #[derive(Component)]
 struct Paint(Handle<StandardMaterial>);
 
+impl Plane {
+    pub(crate) fn id(&self) -> u16 {
+        self.id
+    }
+}
+
+/// Planes someone took over in flight (see vehicles.rs), and when: their records are
+/// ignored for a moment, so a follower's mirror doesn't bring them back before the host
+/// hears. (The host sends for a replacement on its own: it's a plane short.)
+#[derive(Resource, Default)]
+pub(crate) struct Hijacked(pub std::collections::HashMap<u16, f32>);
+const HIJACK_MEMORY: f32 = 4.0;
+
 /// The host: planes due to come in, as seconds to wait.
 #[derive(Resource, Default)]
 struct Due(Vec<f32>);
@@ -96,6 +109,7 @@ pub struct PlanesPlugin;
 impl Plugin for PlanesPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Due(Vec::new()))
+            .init_resource::<Hijacked>()
             .add_systems(Startup, setup_planes)
             .add_observer(paint_planes)
             .add_systems(
@@ -395,16 +409,29 @@ fn damage_planes(
     }
 }
 
-/// Followers: planes the host lost.
+/// Followers: planes the host lost. Everyone: planes someone else hijacked.
+#[allow(clippy::too_many_arguments)]
 fn gone_planes(
     mut commands: Commands,
+    time: Res<Time>,
+    mut hijacked: ResMut<Hijacked>,
     mut gone: ResMut<GoneIn>,
     planes: Query<(Entity, &Plane, &Transform)>,
     parts: MeshParts,
     children: Query<&Children>,
     assets: Res<DebrisAssets>,
 ) {
+    let now = time.elapsed_secs();
+    hijacked.0.retain(|_, t| now - *t < HIJACK_MEMORY);
     gone.0.retain(|&(what, id, vel)| {
+        if what == GONE_HIJACKED {
+            // Someone else is flying it now: it just leaves.
+            hijacked.0.insert(id, now);
+            if let Some((e, ..)) = planes.iter().find(|(_, p, _)| p.id == id) {
+                commands.entity(e).despawn();
+            }
+            return false;
+        }
         if what != GONE_PLANE {
             return true;
         }
@@ -467,6 +494,7 @@ fn mirror_planes(
     mut planes: Query<(Entity, &mut Plane, &mut Grabbable)>,
     mut heard: Local<std::collections::HashMap<u16, f32>>,
     mut was_host: Local<bool>,
+    hijacked: Res<Hijacked>,
 ) {
     let now = time.elapsed_secs();
     let mut records = Vec::new();
@@ -490,6 +518,9 @@ fn mirror_planes(
         return;
     }
     for (id, heading, pos, rot, vel, airport_time) in records {
+        if hijacked.0.contains_key(&id) {
+            continue;
+        }
         heard.insert(id, now);
         match planes.iter_mut().find(|(_, p, _)| p.id == id) {
             Some((_, mut p, mut g)) => {

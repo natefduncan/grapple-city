@@ -76,7 +76,7 @@ cargo test
 | Tab (hold)        | Radial weapon selector: move toward a weapon icon, release Tab |
 | Mouse wheel / + / − | Increase or decrease sniper scope zoom while aiming         |
 | Left Alt          | Aim the equipped weapon, even while a web is attached     |
-| G            | Get into a car, plane or boat, or get out                   |
+| G            | Get into a car, bike, plane, helicopter or boat (planes and helicopters even in flight), or get out |
 | R            | Respawn                                                       |
 | T            | Talk to the nearest pedestrian (see Pedestrian voices)        |
 | Z            | In the air: open / stow the glider (see below)                |
@@ -371,7 +371,7 @@ pieces that fall, settle, can be hooked and swung, and hurt whatever a fast one 
 redrawn with blocky dirt walls. Everything falls into the holes. Craters and the
 rubble's starting push come out the same in every player's game.
 
-Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `arsenal`, `steal`, `police`,
+Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `arsenal`, `steal`, `hijack`, `police`,
 `crater`, `trees`, `interiors`, `density` and `glide`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
 frame rate up, and what could come next.
 
