@@ -4,11 +4,12 @@
 //! It shoots a strand at the crosshair and pulls Pip along it in a straight line, fast,
 //! stopping just short of where it stuck, then flings Pip up and onward. Good for getting
 //! up onto a roof, crossing a street in one go, or getting out of a bad swing. It needs
-//! an arm, replaces the grappling hook if that was out, and recharges for a second
-//! afterwards. Jump during a zip to let go early.
+//! an arm, recharges for a second afterwards, and works alongside the grappling hook:
+//! hook a pedestrian (or a car), then zip off and drag them along behind you. A rope tied
+//! to a building pays out instead, so it doesn't hold you back. Jump to let go early.
 //!
-//! Pip is shielded from crash injuries while zipping (it's a deliberate move), and the
-//! strand is drawn with the grappling rope (see `update_visuals` in main.rs).
+//! Pip is shielded from crash injuries while zipping (it's a deliberate move). The
+//! strand is drawn beside the grappling rope (see `update_visuals` in main.rs).
 
 use bevy::prelude::*;
 
@@ -96,7 +97,6 @@ fn zip_input(
     pad: Res<Pad>,
     look: Res<MouseLook>,
     aim: Res<Aim>,
-    mut grapple: ResMut<Grapple>,
     mut zip: ResMut<WebZip>,
     player: Single<(&mut Player, &Transform, &Injuries)>,
 ) {
@@ -107,12 +107,6 @@ fn zip_input(
         return;
     }
     if zip.active() {
-        // Firing the grappling hook takes over from the zip, keeping the speed.
-        if !matches!(*grapple, Grapple::Idle) {
-            zip.target = None;
-            zip.cooldown = ZIP_COOLDOWN;
-            return;
-        }
         let jump = (look.captured && keys.just_pressed(KeyCode::Space)) || pad.jump;
         if jump {
             zip.finish(&mut p.vel);
@@ -130,7 +124,6 @@ fn zip_input(
     }
     if let Some(target) = aim.0 {
         if zip.start(tf.translation, target) {
-            *grapple = Grapple::Idle;
             p.grounded = false;
         }
     }
@@ -140,6 +133,7 @@ fn zip_input(
 fn drive_zip(
     time: Res<Time>,
     mut zip: ResMut<WebZip>,
+    mut grapple: ResMut<Grapple>,
     player: Single<(&mut Player, &Transform, &mut Injuries)>,
 ) {
     if !zip.active() {
@@ -163,6 +157,11 @@ fn drive_zip(
     // Gravity (added by simulate this frame) is cancelled out by setting the velocity
     // outright every frame.
     p.vel = to / dist * speed;
+    // A rope to a building lets out as you zip away from it; a rope to a person or a
+    // car stays taut, so they get dragged along (simulate shares out the pull).
+    if let Grapple::Attached { anchor, ref mut length, body: None } = *grapple {
+        *length = length.max(anchor.distance(tf.translation + p.vel * dt) + 0.1);
+    }
     p.grounded = false;
     inj.shield(0.3);
 }
@@ -175,6 +174,9 @@ fn debug_zip(
     city: Res<crate::city::City>,
     mut rig: ResMut<crate::CamRig>,
     mut zip: ResMut<WebZip>,
+    mut grapple: ResMut<Grapple>,
+    peds: Query<(Entity, &Transform), With<crate::pedestrians::Pedestrian>>,
+    mut hooked: Local<Option<(Entity, Vec3)>>,
     player: Single<(&Player, &Transform, &Injuries)>,
     mut stage: Local<u32>,
     mut started: Local<f32>,
@@ -183,13 +185,35 @@ fn debug_zip(
     let Ok(dir) = std::env::var("GRAPPLE_AUTOPILOT") else {
         return;
     };
-    if std::env::var("GRAPPLE_AUTOPILOT_TEST").as_deref() != Ok("zip") {
+    let test = std::env::var("GRAPPLE_AUTOPILOT_TEST").unwrap_or_default();
+    let drag = test == "zipdrag";
+    if test != "zip" && !drag {
         return;
     }
     let (p, tf, inj) = *player;
     let t = time.elapsed_secs();
     match *stage {
-        0 if t > 1.5 => {
+        0 if t > 1.0 && drag && hooked.is_none() => {
+            // Hook the nearest pedestrian first.
+            let near = peds
+                .iter()
+                .map(|(e, ptf)| (e, ptf.translation))
+                .filter(|(_, at)| at.distance(tf.translation) < 30.0)
+                .min_by(|a, b| a.1.distance(tf.translation).total_cmp(&b.1.distance(tf.translation)));
+            let Some((entity, at)) = near else {
+                info!("zipdrag test: nobody near");
+                *stage = 9;
+                return;
+            };
+            info!("zipdrag test: hooking pedestrian at {at:.1}");
+            *grapple = Grapple::Flying {
+                pos: tf.translation + Vec3::Y * 0.8,
+                target: at,
+                body: Some(crate::tow::Hooked::new(crate::tow::Body { entity, kind: crate::tow::Kind::Person, local: Vec3::ZERO })),
+            };
+            *hooked = Some((entity, at));
+        }
+        0 if t > 1.5 && (!drag || (hooked.is_some() && matches!(*grapple, Grapple::Attached { .. }))) => {
             // Find a wall up and away, in whichever direction has one.
             let from = tf.translation + Vec3::Y;
             let hit = (0..16).find_map(|i| {
@@ -213,7 +237,7 @@ fn debug_zip(
             if t - *started > 0.3 {
                 commands
                     .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
-                    .observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/shot_zip.png")));
+                    .observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/shot_{test}.png")));
                 *stage = 2;
             }
         }
@@ -226,6 +250,13 @@ fn debug_zip(
                 zip.cooldown,
                 inj.lost
             );
+            if let Some((e, was)) = *hooked {
+                let at = peds.get(e).map(|(_, ptf)| ptf.translation);
+                info!(
+                    "zipdrag test: pedestrian moved from {was:.1} to {at:.1?}, rope {}",
+                    if matches!(*grapple, Grapple::Attached { body: Some(_), .. }) { "still on them" } else { "off" }
+                );
+            }
             *stage = 3;
         }
         3 if t - *started > 4.0 => {

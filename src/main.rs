@@ -577,6 +577,10 @@ struct PlayerBody;
 #[derive(Component)]
 struct Rope;
 
+/// The web zip's strand (see zip.rs), drawn alongside the grappling rope.
+#[derive(Component)]
+struct ZipStrand;
+
 #[derive(Component)]
 struct Hook;
 
@@ -688,6 +692,13 @@ fn setup_player(
 
     commands.spawn((
         Rope,
+        Mesh3d(parts.rope.clone()),
+        MeshMaterial3d(parts.rope_mat.clone()),
+        Transform::default(),
+        Visibility::Hidden,
+    ));
+    commands.spawn((
+        ZipStrand,
         Mesh3d(parts.rope.clone()),
         MeshMaterial3d(parts.rope_mat.clone()),
         Transform::default(),
@@ -1518,10 +1529,17 @@ fn update_visuals(
     rig: Res<CamRig>,
     player: Single<(&Transform, &Player)>,
     mut body: Single<&mut Transform, (With<PlayerBody>, Without<Player>)>,
-    mut rope: Single<(&mut Transform, &mut Visibility), (With<Rope>, Without<Player>, Without<PlayerBody>)>,
+    mut rope: Single<
+        (&mut Transform, &mut Visibility),
+        (With<Rope>, Without<ZipStrand>, Without<Player>, Without<PlayerBody>),
+    >,
+    mut strand: Single<
+        (&mut Transform, &mut Visibility),
+        (With<ZipStrand>, Without<Rope>, Without<Hook>, Without<Player>, Without<PlayerBody>),
+    >,
     mut hook: Single<
         (&mut Transform, &mut Visibility),
-        (With<Hook>, Without<Rope>, Without<Player>, Without<PlayerBody>),
+        (With<Hook>, Without<Rope>, Without<ZipStrand>, Without<Player>, Without<PlayerBody>),
     >,
     avatar: Query<&anim::PipAvatar>,
     body_children: Single<&Children, With<PlayerBody>>,
@@ -1550,22 +1568,37 @@ fn update_visuals(
     let t = (10.0 * time.delta_secs()).min(1.0);
     body.rotation = body.rotation.slerp(target, t);
 
-    // Rope and hook, the rope coming out of Pip's (animated) right hand.
+    // The grappling rope and hook come out of Pip's (animated) right hand. The zip strand
+    // does too when it's the only web out; alongside the rope, it comes from the left.
+    let pip = body_children.iter().find_map(|c| avatar.get(c).ok());
+    let body_world = ptf.mul_transform(**body);
+    let right_hand = pip_hand(&body_world, pip);
     let hook_pos = match *grapple {
-        Grapple::Idle => zip.target,
+        Grapple::Idle => None,
         Grapple::Flying { pos, .. } => Some(pos),
         Grapple::Attached { anchor, .. } => Some(anchor),
     };
     if let Some(end) = hook_pos {
-        let pip = body_children.iter().find_map(|c| avatar.get(c).ok());
-        let hand = pip_hand(&ptf.mul_transform(**body), pip);
         *rope.1 = Visibility::Visible;
-        *rope.0 = rope_transform(hand, end);
+        *rope.0 = rope_transform(right_hand, end);
         *hook.1 = Visibility::Visible;
         hook.0.translation = end;
     } else {
         *rope.1 = Visibility::Hidden;
         *hook.1 = Visibility::Hidden;
+    }
+    if let Some(end) = zip.target {
+        let hand = if hook_pos.is_none() {
+            right_hand
+        } else {
+            // Mirror the right hand across Pip's middle (the model is symmetrical).
+            let mirrored = pip.and_then(|a| a.hand_local).map(|h| Vec3::new(-h.x, h.y, h.z));
+            mirrored.map_or(right_hand, |h| body_world.mul_transform(pip_model_transform()).transform_point(h))
+        };
+        *strand.1 = Visibility::Visible;
+        *strand.0 = rope_transform(hand, end);
+    } else {
+        *strand.1 = Visibility::Hidden;
     }
 }
 
@@ -1595,6 +1628,11 @@ fn update_hud(
         Grapple::Flying { .. } => "hook out",
         Grapple::Attached { body: Some(h), .. } => h.label(),
         Grapple::Attached { .. } => "swinging",
+    };
+    let state = if zip.active() && !matches!(*grapple, Grapple::Idle) {
+        format!("zipping + {state}")
+    } else {
+        state.to_string()
     };
     let fps = diagnostics
         .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FPS)

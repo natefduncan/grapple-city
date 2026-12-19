@@ -103,8 +103,10 @@ Pip's second web ability (L2, or V / the mouse's back thumb button). It shoots a
 at the crosshair and pulls Pip along it in a straight line at up to 50 m/s, stops just
 short of where it stuck, then flings Pip up and onward. Use it to get onto a roof, cross
 a street in one go, or get out of a bad swing. Pip is shielded from crash injuries while
-zipping. It needs an arm, takes over from the grappling hook (and the hook takes over
-from it), and recharges for a second. Jump to let go early. `GRAPPLE_AUTOPILOT_TEST=zip`
+zipping. It needs an arm and recharges for a second. It works alongside the grappling
+hook: web a pedestrian, then zip off and drag them along behind you (a rope tied to a
+building pays out instead). Jump to let go early. `GRAPPLE_AUTOPILOT_TEST=zip` (and
+`zipdrag`, which hooks a pedestrian first)
 zips up to a wall and saves a screenshot.
 
 ### Pause menu
