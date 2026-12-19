@@ -325,7 +325,6 @@ fn receive(
     time: Res<Time>,
     mut net: ResMut<Net>,
     parts: Res<AvatarParts>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     mut remotes: Query<&mut RemotePlayer>,
 ) {
     let now = time.elapsed_secs();
@@ -363,7 +362,7 @@ fn receive(
             }
             None => {
                 info!("multiplayer: player joined from {from}");
-                let entity = spawn_remote(&mut commands, &parts, &mut materials, id, &state, now);
+                let entity = spawn_remote(&mut commands, &parts, id, &state, now);
                 net.peers.insert(id, Peer { addr: from, seq, heard: now, entity });
             }
         }
@@ -386,14 +385,13 @@ fn receive(
 fn spawn_remote(
     commands: &mut Commands,
     parts: &AvatarParts,
-    materials: &mut Assets<StandardMaterial>,
     id: u64,
     s: &State,
     now: f32,
 ) -> Entity {
-    // A suit colour of their own, steering clear of the local player's red.
-    let hue = 40.0 + (id % 280) as f32;
-    let suit = materials.add(Color::hsl(hue, 0.65, 0.5));
+    // A skin colour of their own, steering clear of the local player's teal.
+    let hue = (200.0 + (id % 280) as f32) % 360.0;
+    let skin = Color::hsl(hue, 0.65, 0.45);
     let rope = commands
         .spawn((Mesh3d(parts.rope.clone()), MeshMaterial3d(parts.rope_mat.clone()), Transform::default(), Visibility::Hidden))
         .id();
@@ -404,7 +402,7 @@ fn spawn_remote(
     let mut body = Entity::PLACEHOLDER;
     root.with_children(|p| {
         let mut b = p.spawn((Transform::from_rotation(s.rot), Visibility::default()));
-        b.with_children(|b| crate::spawn_avatar(b, parts, suit));
+        b.with_children(|b| crate::spawn_avatar(b, parts, Some(skin)));
         body = b.id();
     });
     root.insert(RemotePlayer {
@@ -478,7 +476,10 @@ fn debug_net(
 fn remote_injuries(
     mut commands: Commands,
     mut remotes: Query<&mut RemotePlayer>,
-    limbs: Query<(Entity, &Limb, &ChildOf)>,
+    limbs: Query<(Entity, &Limb)>,
+    parents: Query<&ChildOf>,
+    globals: Query<&GlobalTransform>,
+    avatar: Res<AvatarParts>,
     mut visibility: Query<&mut Visibility>,
     parts: MeshParts,
     children: Query<&Children>,
@@ -497,24 +498,35 @@ fn remote_injuries(
                 *v = if on { Visibility::Inherited } else { Visibility::Hidden };
             }
         };
-        let at = parts.get(r.body).map(|p| p.2.translation()).unwrap_or(r.net_pos);
+        let at = globals.get(r.body).map(|g| g.translation()).unwrap_or(r.net_pos);
         if now & DEAD != 0 {
             if before & DEAD == 0 {
-                debris::shatter(&mut commands, &parts, &children, r.body, r.net_vel * 0.6, 9.0, 0.25, &mut rng);
+                let pieces = debris::shatter(&mut commands, &parts, &children, r.body, r.net_vel * 0.6, 9.0, 0.25, &mut rng);
+                if pieces.is_empty() {
+                    if let Ok(at) = globals.get(r.body) {
+                        let left = (0..4u8).filter(|l| before & (1 << l) == 0);
+                        crate::pip_pieces(&mut commands, &avatar, at, left, r.net_vel * 0.6, 9.0, &mut rng);
+                    }
+                }
                 debris::burst(&mut commands, &assets, None, at, r.net_vel * 0.4, 24, 10.0, &mut rng);
                 show(r.body, false);
             }
             continue;
         }
         show(r.body, true);
-        for (e, limb, parent) in &limbs {
-            if parent.parent() != r.body {
+        for (e, limb) in &limbs {
+            if !crate::is_under(e, r.body, &parents) {
                 continue;
             }
             let bit = 1 << limb.0;
             let lost = now & bit != 0;
             if lost && before & bit == 0 && before & DEAD == 0 {
-                debris::break_off(&mut commands, &parts, e, r.net_vel * 0.8 + Vec3::Y * 4.0, 7.0, 0.2, &mut rng);
+                let fling = r.net_vel * 0.8 + Vec3::Y * 4.0;
+                if debris::break_off(&mut commands, &parts, e, fling, 7.0, 0.2, &mut rng).is_none() {
+                    if let Ok(at) = globals.get(e) {
+                        crate::limb_debris(&mut commands, &avatar, limb.0, at, fling, &mut rng);
+                    }
+                }
                 debris::burst(&mut commands, &assets, None, at, r.net_vel * 0.5, 8, 6.0, &mut rng);
             }
             show(e, !lost);

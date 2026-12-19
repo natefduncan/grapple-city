@@ -385,7 +385,7 @@ fn damage_cars(
             let fling = car_vel + hitter_vel * 0.4 + Vec3::Y * 7.0;
             // Shards of paint from the body (always the car's first child).
             let body = children.get(e).ok().and_then(|c| c.first().copied());
-            if let Some((_, paint, at, _)) = body.and_then(|b| parts.get(b).ok()) {
+            if let Some((_, paint, at, _, _)) = body.and_then(|b| parts.get(b).ok()) {
                 debris::burst(&mut commands, &assets, Some(paint.0.clone()), at.translation(), fling, 14, 10.0, &mut rng);
             }
             debris::shatter(&mut commands, &parts, &children, e, fling, 9.0, 0.4, &mut rng);

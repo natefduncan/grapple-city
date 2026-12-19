@@ -102,6 +102,14 @@ the fog to the colour just above the horizon. Swap in any other 2:1 PNG to chang
 if the file is missing the game falls back to a flat sky. `cargo run` finds `assets/` in
 the project folder; to run the `.exe` on its own, keep an `assets/` folder next to it.
 
+## Player model
+
+You play as Pip, a low-poly frog (358 faces) with a 15-bone rig. The source is
+`art/pip.blend`; export it to `assets/pip.glb` (glTF binary, +Y up, skins on, only `Pip`
+and `Pip_Rig` selected) after editing. Other players' Pips get their own skin colour.
+Lost limbs collapse the arm or leg bone and fly off as capsules; on death Pip comes apart
+into simple pieces, since a skinned mesh can't be thrown around as debris.
+
 ## Destruction
 
 - **You:** crash into a building, car or person too fast and a limb comes off; much too

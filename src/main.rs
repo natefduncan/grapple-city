@@ -138,6 +138,8 @@ fn main() {
             )
                 .chain(),
         )
+        .add_systems(Update, (tag_pip_limbs, sync_limb_bones).chain())
+        .add_observer(tint_pip)
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
         .add_systems(Update, debug_wall.before(simulate).after(grapple_input))
@@ -1113,18 +1115,23 @@ fn setup_city(
 
 fn setup_player(
     mut commands: Commands,
+    assets: Res<AssetServer>,
     target: Res<SceneTarget>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let parts = AvatarParts {
-        torso: meshes.add(Capsule3d::new(0.3, 0.7)),
-        head: meshes.add(Sphere::new(0.25)),
-        leg: meshes.add(Capsule3d::new(0.11, 0.5)),
-        arm: meshes.add(Capsule3d::new(0.09, 0.5)),
+        pip: assets.load(GltfAssetLabel::Scene(0).from_asset(PIP_MODEL)),
+        leg: meshes.add(Capsule3d::new(0.10, 0.45)),
+        arm: meshes.add(Capsule3d::new(0.075, 0.45)),
+        limb_mat: materials.add(PIP_SKIN),
+        torso_piece: meshes.add(Sphere::new(0.4).mesh().ico(1).unwrap()),
+        head_piece: meshes.add(Sphere::new(0.36).mesh().ico(1).unwrap()),
+        eye_piece: meshes.add(Sphere::new(0.13).mesh().ico(0).unwrap()),
+        belly_mat: materials.add(Color::srgb(0.90, 0.78, 0.48)),
+        eye_mat: materials.add(Color::srgb(1.0, 0.62, 0.04)),
         rope: meshes.add(Cylinder::new(0.07, 1.0)),
         hook: meshes.add(Sphere::new(0.25)),
-        skin: materials.add(Color::srgb(0.95, 0.80, 0.65)),
         dark: materials.add(Color::srgb(0.12, 0.12, 0.15)),
         rope_mat: materials.add(StandardMaterial {
             base_color: Color::srgb(0.95, 0.92, 0.80),
@@ -1132,7 +1139,6 @@ fn setup_player(
             ..default()
         }),
     };
-    let suit = materials.add(Color::srgb(0.85, 0.25, 0.15));
 
     commands
         .spawn((
@@ -1149,7 +1155,7 @@ fn setup_player(
         .with_children(|p| {
             // The body is a child so it can tilt along the rope without moving the collider.
             p.spawn((PlayerBody, Transform::default(), Visibility::default()))
-                .with_children(|b| spawn_avatar(b, &parts, suit));
+                .with_children(|b| spawn_avatar(b, &parts, None));
         });
 
     commands.spawn((
@@ -1196,43 +1202,158 @@ fn setup_player(
 /// Meshes and materials for a runner, shared by the local player and remote ones.
 #[derive(Resource)]
 struct AvatarParts {
-    torso: Handle<Mesh>,
-    head: Handle<Mesh>,
+    /// Pip the frog (assets/pip.glb, made in art/pip.blend): a rigged, skinned model.
+    pip: Handle<WorldAsset>,
+    /// Pip's limbs are bones rather than separate meshes, so a lost limb flies off as
+    /// one of these capsules instead.
     leg: Handle<Mesh>,
     arm: Handle<Mesh>,
+    limb_mat: Handle<StandardMaterial>,
+    /// When Pip dies he comes apart into these low-poly lumps.
+    torso_piece: Handle<Mesh>,
+    head_piece: Handle<Mesh>,
+    eye_piece: Handle<Mesh>,
+    belly_mat: Handle<StandardMaterial>,
+    eye_mat: Handle<StandardMaterial>,
     rope: Handle<Mesh>,
     hook: Handle<Mesh>,
-    skin: Handle<StandardMaterial>,
     dark: Handle<StandardMaterial>,
     rope_mat: Handle<StandardMaterial>,
 }
 
-/// Spawns a runner's body parts under `b`, centred on the torso.
-fn spawn_avatar(b: &mut ChildSpawnerCommands, parts: &AvatarParts, suit: Handle<StandardMaterial>) {
-    b.spawn((Mesh3d(parts.torso.clone()), MeshMaterial3d(suit.clone()), Transform::default()));
-    b.spawn((
-        Mesh3d(parts.head.clone()),
-        MeshMaterial3d(parts.skin.clone()),
-        Transform::from_xyz(0.0, 0.72, 0.0),
+const PIP_MODEL: &str = "pip.glb";
+/// Pip is modelled 1.65 m tall; this makes him about as tall as the collider.
+const PIP_SCALE: f32 = 1.15;
+/// Pip's skin colour, matching the model's "Pip_Skin" material.
+const PIP_SKIN: Color = Color::srgb(0.02, 0.36, 0.30);
+/// The bones whose loss takes the whole arm or leg with them.
+const PIP_LIMB_BONES: [(&str, u8); 4] = [
+    ("thigh.L", injury::LEFT_LEG),
+    ("thigh.R", injury::RIGHT_LEG),
+    ("upper_arm.L", injury::LEFT_ARM),
+    ("upper_arm.R", injury::RIGHT_ARM),
+];
+
+/// On a remote player's model: recolour Pip's skin so players can tell each other apart.
+#[derive(Component)]
+struct PipTint(Color);
+
+/// Spawns a runner's model under `b`, centred on the collider. `tint` recolours the skin.
+fn spawn_avatar(b: &mut ChildSpawnerCommands, parts: &AvatarParts, tint: Option<Color>) {
+    let mut model = b.spawn((
+        WorldAssetRoot(parts.pip.clone()),
+        // Feet at the bottom of the collider; the model faces +Z, the body faces -Z.
+        Transform {
+            translation: Vec3::Y * -PLAYER_RADIUS,
+            rotation: Quat::from_rotation_y(std::f32::consts::PI),
+            scale: Vec3::splat(PIP_SCALE),
+        },
     ));
-    // Legs
-    for (x, limb) in [(-0.14, injury::LEFT_LEG), (0.14, injury::RIGHT_LEG)] {
-        b.spawn((
-            injury::Limb(limb),
-            Mesh3d(parts.leg.clone()),
-            MeshMaterial3d(parts.dark.clone()),
-            Transform::from_xyz(x, -0.62, 0.0),
-        ));
+    if let Some(color) = tint {
+        model.insert(PipTint(color));
     }
-    // Arms raised up, as if holding the rope
-    for (x, limb) in [(-0.32, injury::LEFT_ARM), (0.32, injury::RIGHT_ARM)] {
-        b.spawn((
-            injury::Limb(limb),
-            Mesh3d(parts.arm.clone()),
-            MeshMaterial3d(suit.clone()),
-            Transform::from_xyz(x, 0.6, 0.0),
-        ));
+}
+
+/// Once a Pip model has spawned, mark its limb bones so injuries can find them.
+fn tag_pip_limbs(mut commands: Commands, bones: Query<(Entity, &Name), Added<Name>>) {
+    for (entity, name) in &bones {
+        if let Some(&(_, limb)) = PIP_LIMB_BONES.iter().find(|(bone, _)| name.as_str() == *bone) {
+            commands.entity(entity).insert((injury::Limb(limb), Visibility::Inherited));
+        }
     }
+}
+
+/// Hiding a skinned limb doesn't hide its vertices, so the injury code's "hide this limb"
+/// shrinks the bone (and everything below it) to nothing instead.
+fn sync_limb_bones(mut bones: Query<(&Visibility, &mut Transform), (With<injury::Limb>, Changed<Visibility>)>) {
+    for (vis, mut tf) in &mut bones {
+        tf.scale = if *vis == Visibility::Hidden { Vec3::splat(1e-4) } else { Vec3::ONE };
+    }
+}
+
+/// Give a remote player's Pip its own skin colour.
+fn tint_pip(
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
+    tints: Query<&PipTint>,
+    children: Query<&Children>,
+    mut meshes: Query<(&mut MeshMaterial3d<StandardMaterial>, &bevy::gltf::GltfMaterialName)>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let Ok(tint) = tints.get(ready.entity) else {
+        return;
+    };
+    let mut skin = None;
+    for e in children.iter_descendants(ready.entity) {
+        let Ok((mut mat, name)) = meshes.get_mut(e) else {
+            continue;
+        };
+        if name.0 != "Pip_Skin" {
+            continue;
+        }
+        let tinted = skin
+            .get_or_insert_with(|| {
+                let mut m = materials.get(&mat.0).cloned().unwrap_or_default();
+                m.base_color = tint.0;
+                materials.add(m)
+            })
+            .clone();
+        mat.0 = tinted;
+    }
+}
+
+/// True if `e` is somewhere below `root` in the hierarchy.
+fn is_under(e: Entity, root: Entity, parents: &Query<&ChildOf>) -> bool {
+    parents.iter_ancestors(e).any(|a| a == root)
+}
+
+/// Pip coming apart: a torso, head, eyes and whichever limbs are still on, flung from
+/// where `body` is. Returns the pieces, torso first (the camera follows it).
+fn pip_pieces<R: Rng>(
+    commands: &mut Commands,
+    parts: &AvatarParts,
+    body: &GlobalTransform,
+    limbs_left: impl Iterator<Item = u8>,
+    vel: Vec3,
+    spread: f32,
+    rng: &mut R,
+) -> Vec<Entity> {
+    let (rot, at) = (body.rotation(), body.translation());
+    let mut spawn = |mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, offset: Vec3, rng: &mut R| {
+        let kick = Vec3::new(rng.random_range(-1.0..1.0), rng.random_range(-0.3..1.0), rng.random_range(-1.0..1.0));
+        let tf = Transform::from_translation(at + rot * offset).with_rotation(rot);
+        debris::spawn_piece(commands, mesh.clone(), mat.clone(), tf, vel + kick * spread, 0.3, rng)
+    };
+    let mut pieces = vec![
+        spawn(&parts.torso_piece, &parts.belly_mat, Vec3::new(0.0, -0.05, 0.0), rng),
+        spawn(&parts.head_piece, &parts.limb_mat, Vec3::new(0.0, 0.55, 0.0), rng),
+        spawn(&parts.eye_piece, &parts.eye_mat, Vec3::new(-0.2, 0.8, -0.1), rng),
+        spawn(&parts.eye_piece, &parts.eye_mat, Vec3::new(0.2, 0.8, -0.1), rng),
+    ];
+    for limb in limbs_left {
+        let (mesh, offset) = match limb {
+            injury::LEFT_LEG => (&parts.leg, Vec3::new(-0.22, -0.55, 0.0)),
+            injury::RIGHT_LEG => (&parts.leg, Vec3::new(0.22, -0.55, 0.0)),
+            injury::LEFT_ARM => (&parts.arm, Vec3::new(-0.5, 0.15, 0.0)),
+            _ => (&parts.arm, Vec3::new(0.5, 0.15, 0.0)),
+        };
+        pieces.push(spawn(mesh, &parts.limb_mat, offset, rng));
+    }
+    pieces
+}
+
+/// A lost limb flies off as a skin-coloured capsule (Pip's limbs aren't separate meshes).
+fn limb_debris(
+    commands: &mut Commands,
+    parts: &AvatarParts,
+    limb: u8,
+    at: &GlobalTransform,
+    vel: Vec3,
+    rng: &mut impl Rng,
+) {
+    let mesh = if limb <= injury::RIGHT_LEG { parts.leg.clone() } else { parts.arm.clone() };
+    let spot = Transform::from_translation(at.translation()).with_rotation(at.rotation());
+    let kick = Vec3::new(rng.random_range(-1.0..1.0), rng.random_range(0.0..1.0), rng.random_range(-1.0..1.0)) * 5.0;
+    debris::spawn_piece(commands, mesh, parts.limb_mat.clone(), spot, vel + kick, 0.2, rng);
 }
 
 /// Places the unit-length rope cylinder so it spans from `hand` to `end`.

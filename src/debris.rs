@@ -91,7 +91,13 @@ pub fn spawn_piece(
 pub type MeshParts<'w, 's> = Query<
     'w,
     's,
-    (&'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>, &'static GlobalTransform, &'static InheritedVisibility),
+    (
+        &'static Mesh3d,
+        &'static MeshMaterial3d<StandardMaterial>,
+        &'static GlobalTransform,
+        &'static InheritedVisibility,
+        Has<bevy::mesh::skinning::SkinnedMesh>,
+    ),
 >;
 
 /// Turns one visible mesh entity into a flying piece (the original is left alone; hide
@@ -105,8 +111,9 @@ pub fn break_off(
     radius: f32,
     rng: &mut impl Rng,
 ) -> Option<Entity> {
-    let (mesh, mat, global, visible) = parts.get(entity).ok()?;
-    if !visible.get() {
+    let (mesh, mat, global, visible, skinned) = parts.get(entity).ok()?;
+    // A skinned mesh can't be drawn without its skeleton; callers make their own pieces.
+    if !visible.get() || skinned {
         return None;
     }
     let v = vel + random_dir(rng) * rng.random_range(0.3..1.0) * spread;

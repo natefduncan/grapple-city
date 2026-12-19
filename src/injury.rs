@@ -14,7 +14,7 @@ use rand::Rng;
 
 use crate::{
     debris::{self, DebrisAssets, Mayhem, MeshParts},
-    CamRig, Grapple, Player, PlayerBody, PLAYER_RADIUS, SPAWN,
+    is_under, limb_debris, AvatarParts, CamRig, Grapple, Player, PlayerBody, PLAYER_RADIUS, SPAWN,
 };
 
 /// Side-on impact speeds (m/s) that cost a limb, or kill.
@@ -156,7 +156,10 @@ fn apply_injuries(
     assets: Res<DebrisAssets>,
     player: Single<(&mut Injuries, &Player, &Transform)>,
     body: Single<Entity, With<PlayerBody>>,
-    limbs: Query<(Entity, &Limb, &ChildOf)>,
+    limbs: Query<(Entity, &Limb)>,
+    parents: Query<&ChildOf>,
+    globals: Query<&GlobalTransform>,
+    avatar: Res<AvatarParts>,
     mut visibility: Query<&mut Visibility>,
     parts: MeshParts,
     children: Query<&Children>,
@@ -174,13 +177,20 @@ fn apply_injuries(
 
     let attached: Vec<(Entity, u8)> = limbs
         .iter()
-        .filter(|(_, l, parent)| parent.parent() == body && inj.has(l.0))
-        .map(|(e, l, _)| (e, l.0))
+        .filter(|(e, l)| is_under(*e, body, &parents) && inj.has(l.0))
+        .map(|(e, l)| (e, l.0))
         .collect();
 
     if hit.worst >= DEATH_SPEED || attached.is_empty() {
         // Come apart.
-        let pieces = debris::shatter(&mut commands, &parts, &children, body, p.vel * 0.6, 9.0, 0.25, &mut rng);
+        let mut pieces = debris::shatter(&mut commands, &parts, &children, body, p.vel * 0.6, 9.0, 0.25, &mut rng);
+        if pieces.is_empty() {
+            // Pip is one skinned mesh, so he comes apart into stand-in pieces instead.
+            if let Ok(at) = globals.get(body) {
+                let left = attached.iter().map(|&(_, l)| l);
+                pieces = crate::pip_pieces(&mut commands, &avatar, at, left, p.vel * 0.6, 9.0, &mut rng);
+            }
+        }
         debris::burst(&mut commands, &assets, None, tf.translation, p.vel * 0.4, 24, 10.0, &mut rng);
         if let Ok(mut v) = visibility.get_mut(body) {
             *v = Visibility::Hidden;
@@ -200,7 +210,12 @@ fn apply_injuries(
     let legs: Vec<_> = attached.iter().filter(|(_, l)| *l <= RIGHT_LEG).copied().collect();
     let pool = if hit.landing && !legs.is_empty() { &legs } else { &attached };
     let (entity, limb) = pool[rng.random_range(0..pool.len())];
-    debris::break_off(&mut commands, &parts, entity, p.vel * 0.8 + Vec3::Y * 4.0, 7.0, 0.2, &mut rng);
+    let fling = p.vel * 0.8 + Vec3::Y * 4.0;
+    if debris::break_off(&mut commands, &parts, entity, fling, 7.0, 0.2, &mut rng).is_none() {
+        if let Ok(at) = globals.get(entity) {
+            limb_debris(&mut commands, &avatar, limb, at, fling, &mut rng);
+        }
+    }
     if let Ok(mut v) = visibility.get_mut(entity) {
         *v = Visibility::Hidden;
     }
@@ -223,7 +238,8 @@ fn respawn(
     player: Single<(&mut Injuries, &mut Player, &mut Transform)>,
     body: Single<Entity, With<PlayerBody>>,
     pieces: Query<&Transform, (With<debris::Debris>, Without<Player>)>,
-    limbs: Query<(Entity, &ChildOf), With<Limb>>,
+    limbs: Query<Entity, With<Limb>>,
+    parents: Query<&ChildOf>,
     mut visibility: Query<&mut Visibility>,
 ) {
     let (mut inj, mut p, mut tf) = player.into_inner();
@@ -250,8 +266,8 @@ fn respawn(
     if let Ok(mut v) = visibility.get_mut(body) {
         *v = Visibility::Inherited;
     }
-    for (limb, parent) in &limbs {
-        if parent.parent() == body {
+    for limb in &limbs {
+        if is_under(limb, body, &parents) {
             if let Ok(mut v) = visibility.get_mut(limb) {
                 *v = Visibility::Inherited;
             }
