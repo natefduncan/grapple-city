@@ -14,7 +14,9 @@
 //!   Shift        sprint on the ground
 //!   Space        jump; on a wall, wall jump
 //!   (wall run)   in the air, move fast along a wall while holding a direction
-//!   F / middle   fire the bazooka (see weapons.rs)
+//!   F / middle   use your weapon: fire, throw or swing (hold for the machine gun)
+//!   Tab (hold)   weapon wheel: move the mouse to a weapon, let go to pick it; 1-7 and
+//!                the mouse wheel pick one too (see arsenal.rs)
 //!   R            respawn
 //!   M            mute / unmute (see sound.rs)
 //!
@@ -36,6 +38,7 @@ use bevy::{
 };
 
 mod anim;
+mod arsenal;
 mod chat;
 mod city;
 mod debris;
@@ -191,10 +194,12 @@ fn main() {
             chat::ChatPlugin,
             density::DensityPlugin,
             interiors::InteriorsPlugin,
+            arsenal::ArsenalPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
         .init_resource::<Aim>()
+        .init_resource::<RightHand>()
         .init_resource::<MouseLook>()
         .init_resource::<DebugInput>()
         .add_systems(Startup, (setup_render_target, city::setup_city, setup_player, setup_hud).chain())
@@ -659,9 +664,9 @@ struct SpeedText;
 struct HelpText;
 
 const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | G: steal car/plane | R: respawn | T: talk | M: mute | F11: fullscreen\n\
+     RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: attack | Tab (hold) / 1-7 / wheel: weapons | G: steal car/plane | R: respawn | T: talk | M: mute | F11: fullscreen\n\
      Controller: L stick move | R stick look | R2 grapple | L2 second web | Circle reel | X jump | L1/L3 sprint | \
-     R1 bazooka | Square steal car/plane | Triangle respawn | Options menu\n\
+     R1 attack | R3 weapon wheel | Square steal car/plane | Triangle respawn | Options menu\n\
      Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";
 const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
 
@@ -713,6 +718,10 @@ struct DebugInput {
     dir: Option<Vec3>,
     jump: bool,
 }
+
+/// Where Pip's right hand is this frame (it holds the rope and your weapon).
+#[derive(Resource, Default)]
+struct RightHand(Vec3);
 
 /// Where the crosshair currently points, if it is a valid hook target.
 #[derive(Resource, Default)]
@@ -1124,8 +1133,11 @@ fn camera_look(
     mut look: ResMut<MouseLook>,
     mut rig: ResMut<CamRig>,
     settings: Res<settings::Settings>,
+    wheel: Res<arsenal::Wheel>,
 ) {
     let dt = time.delta_secs();
+    // While the weapon wheel is open the mouse and right stick choose a weapon instead.
+    let pointing = !wheel.open;
     let mut turn = Vec2::ZERO; // radians: x = yaw left, y = pitch up
 
     // Arrow keys always work.
@@ -1135,12 +1147,12 @@ fn camera_look(
 
     // Right stick, with a squared response for fine aiming near the centre.
     let invert = if settings.invert_y { -1.0 } else { 1.0 };
-    let stick = pad.look * pad.look.length();
+    let stick = if pointing { pad.look * pad.look.length() } else { Vec2::ZERO };
     turn.x -= stick.x * PAD_LOOK_SPEED * settings.pad_look * dt;
     turn.y += stick.y * PAD_LOOK_SPEED * settings.pad_look * invert * dt;
 
     let cursor_pos = window.cursor_position();
-    if look.captured {
+    if look.captured && pointing {
         // Prefer raw mouse motion; fall back to how far the cursor moved.
         let mut delta = motion.delta;
         if delta == Vec2::ZERO {
@@ -1682,6 +1694,7 @@ fn update_visuals(
     >,
     avatar: Query<&anim::PipAvatar>,
     body_children: Single<&Children, With<PlayerBody>>,
+    mut hand: ResMut<RightHand>,
 ) {
     let (ptf, p) = *player;
 
@@ -1718,6 +1731,7 @@ fn update_visuals(
     let pip = body_children.iter().find_map(|c| avatar.get(c).ok());
     let body_world = ptf.mul_transform(**body);
     let right_hand = pip_hand(&body_world, pip);
+    hand.0 = right_hand;
     let hook_pos = match *grapple {
         Grapple::Idle => None,
         Grapple::Flying { pos, .. } => Some(pos),

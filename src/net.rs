@@ -64,7 +64,7 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 9;
+const VERSION: u8 = 10;
 /// What follows the version byte: a player's state, or a batch of the host's cars and
 /// pedestrians.
 const KIND_PLAYER: u8 = 0;
@@ -145,6 +145,10 @@ pub enum NetEvent {
     Splatted { ped: u16, vel: Vec3 },
     /// The host destroyed shared thing `id` of kind `what` (see world::Gone), moving at `vel`.
     Gone { what: u8, id: u16, vel: Vec3 },
+    /// A gun, grenade or lightsaber (arsenal::Weapon number `weapon`) was used from `from`
+    /// towards `dir`. `seed` (24 bits) picks the bullets' spread; for a grenade it's its
+    /// number and `dir` its velocity; for a lightsaber, which way it swung.
+    Shot { weapon: u8, seed: u32, from: Vec3, dir: Vec3 },
 }
 
 /// Events from this game, waiting to be sent.
@@ -341,6 +345,7 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
             NetEvent::Wrecked { car, fling } => (2, car as u32, fling, Vec3::ZERO),
             NetEvent::Splatted { ped, vel } => (3, ped as u32, vel, Vec3::ZERO),
             NetEvent::Gone { what, id, vel } => (4, (what as u32) << 16 | id as u32, vel, Vec3::ZERO),
+            NetEvent::Shot { weapon, seed, from, dir } => (5, (weapon as u32) << 24 | seed & 0xFF_FFFF, from, dir),
         };
         b.extend_from_slice(&n.to_le_bytes());
         b.push(kind);
@@ -426,6 +431,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
                 2 => NetEvent::Wrecked { car: rocket as u16, fling: a },
                 3 => NetEvent::Splatted { ped: rocket as u16, vel: a },
                 4 => NetEvent::Gone { what: (rocket >> 16) as u8, id: rocket as u16, vel: a },
+                5 if d.length() < 200.0 => NetEvent::Shot { weapon: (rocket >> 24) as u8, seed: rocket & 0xFF_FFFF, from: a, dir: d },
                 _ => return None,
             },
         ));
@@ -1218,6 +1224,7 @@ mod tests {
             events: vec![
                 (7, NetEvent::Fire { rocket: 3, from: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X }),
                 (8, NetEvent::Explode { rocket: 3, at: Vec3::new(-4.0, 5.5, 6.0) }),
+                (9, NetEvent::Shot { weapon: 5, seed: 0xABCDEF, from: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::new(0.0, 4.0, -20.0) }),
             ],
             damage_digest: 0x1234_5678_9ABC_DEF0,
             damage: vec![(Vec3::new(38.0, 7.0, -30.5), 3.5), (Vec3::new(-2.0, 50.0, 1.0), 3.5)],

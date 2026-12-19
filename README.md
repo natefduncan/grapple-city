@@ -72,7 +72,9 @@ cargo test
 | W A S D      | Run, steer in the air, pump your swing                        |
 | Shift        | Sprint                                                        |
 | Space        | Jump; wall jump while wall running                            |
-| F or middle mouse | Fire the bazooka (works while swinging)                  |
+| F or middle mouse | Use your weapon: fire, throw or swing (hold for the machine gun) |
+| Tab (hold)        | Weapon wheel: move the mouse to a weapon, let go of Tab   |
+| 1–7 / mouse wheel | Pick a weapon                                             |
 | G            | Get into (steal) a car or plane, or get out                   |
 | R            | Respawn                                                       |
 | T            | Talk to the nearest pedestrian (see Pedestrian voices)        |
@@ -95,7 +97,8 @@ capture is needed.
 | Circle       | Reel the rope in                                              |
 | Cross (X)    | Jump; wall jump; let go of the rope in the air                |
 | L1 or L3     | Sprint                                                        |
-| R1           | Fire the bazooka                                              |
+| R1           | Use your weapon (hold for the machine gun)                    |
+| R3           | Weapon wheel: push the right stick at a weapon, let it go     |
 | Square       | Get into (steal) a car or plane, or get out                   |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
@@ -337,7 +340,7 @@ pieces that fall, settle, can be hooked and swung, and hurt whatever a fast one 
 redrawn with blocky dirt walls. Everything falls into the holes. Craters and the
 rubble's starting push come out the same in every player's game.
 
-Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `steal`, `police`,
+Autopilot tests for these: `GRAPPLE_AUTOPILOT_TEST=planes`, `arsenal`, `steal`, `police`,
 `crater`, `trees`, `interiors` and `density`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what's been done to keep the
 frame rate up, and what could come next.
 
@@ -374,6 +377,19 @@ Under WSL there is usually no audio device, so the game is silent there; use
   The blast knocks down or splatters people, wrecks cars, and throws you (and injures
   you if you're close, so don't fire at a wall you're hugging). You need at least one arm
   to fire; it reloads in under a second.
+- **The other weapons** (see `src/arsenal.rs`), picked from the weapon wheel:
+  - **Grenades** are thrown in an arc, bounce, and go off after a couple of seconds
+    with a rocket-sized blast.
+  - **Pistol:** one accurate shot each press. **Machine gun:** hold to fire; it sprays.
+  - **Shotgun:** a spray of pellets: brutal up close, weak further off.
+  - **Sniper rifle:** slow, but dead straight and a long way; one shot splatters a
+    person or wrecks a car.
+  - **Lightsaber:** swing at anything within reach: people come apart, cars are cut
+    open, walls and trees lose a slice. It knocks police rockets back the way they came.
+
+  Bullets knock people down (three hits and they come apart), dent and wreck cars, take
+  out the police and the helicopter, and cost other players limbs. Shots are shared, so
+  other players see your tracers, grenades and swings and get hurt by them.
 - **Grappling people and cars:** the hook catches people and cars as well as buildings.
   The rope then pulls on both ends, the lighter one more. People are lighter than you,
   so hooking someone yanks them off their feet; reel them in (right mouse / L2) or leap

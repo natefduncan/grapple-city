@@ -9,7 +9,8 @@
 //!   R2            fire the grappling hook; hold to stay attached
 //!   L2            second web (see web2.rs)
 //!   Circle        reel the rope in
-//!   R1            fire the bazooka
+//!   R1            fire / swing whatever you're holding (hold for the machine gun)
+//!   R3            weapon wheel: push the right stick at a weapon, let go to pick it
 //!   Cross         jump; wall jump; let go of the rope in the air
 //!   L1 or L3      sprint
 //!   Triangle      respawn
@@ -46,7 +47,11 @@ pub struct Pad {
     /// The second web (see web2.rs): just pressed, just released.
     pub web2: bool,
     pub web2_released: bool,
-    pub bazooka: bool,
+    /// Use the weapon you're holding (see arsenal.rs): just pressed, held.
+    pub attack: bool,
+    pub attack_held: bool,
+    /// Open (or close) the weapon wheel: just pressed.
+    pub wheel: bool,
     pub jump: bool,
     pub sprint: bool,
     pub respawn: bool,
@@ -83,7 +88,9 @@ pub(crate) fn read_pads(
         pad.reel |= g.pressed(GamepadButton::East);
         pad.web2 |= g.just_pressed(GamepadButton::LeftTrigger2);
         pad.web2_released |= g.just_released(GamepadButton::LeftTrigger2);
-        pad.bazooka |= g.just_pressed(GamepadButton::RightTrigger);
+        pad.attack |= g.just_pressed(GamepadButton::RightTrigger);
+        pad.attack_held |= g.pressed(GamepadButton::RightTrigger);
+        pad.wheel |= g.just_pressed(GamepadButton::RightThumb);
         pad.jump |= g.just_pressed(GamepadButton::South);
         pad.sprint |= g.pressed(GamepadButton::LeftTrigger) || g.pressed(GamepadButton::LeftThumb);
         pad.respawn |= g.just_pressed(GamepadButton::North);

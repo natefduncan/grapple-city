@@ -65,6 +65,11 @@ const BLAME_WINDOW: f32 = 0.8;
 const WASTED_FOR: f32 = 5.0;
 const ESCAPED_FOR: f32 = 3.0;
 
+/// Bullets and lightsabers that hit our police this frame (see arsenal.rs): (where,
+/// how hard it throws them).
+#[derive(Resource, Default)]
+pub struct Struck(pub Vec<(Vec3, Vec3)>);
+
 /// How wanted you are.
 #[derive(Resource, Default)]
 pub struct Infamy {
@@ -193,6 +198,7 @@ pub struct PolicePlugin;
 impl Plugin for PolicePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Infamy>()
+            .init_resource::<Struck>()
             .init_resource::<PoliceOut>()
             .init_resource::<Blame>()
             .init_resource::<BannerState>()
@@ -653,6 +659,7 @@ fn publish(mut out: ResMut<PoliceOut>, cops: Query<(&Cop, &Transform)>, helis: Q
 fn hurt_police(
     mut commands: Commands,
     blasts: Res<Blasts>,
+    mut struck: ResMut<Struck>,
     cars: Res<CarColliders>,
     hazards: Res<crate::rubble::Hazards>,
     player: Single<(&Transform, &Player), Without<Cop>>,
@@ -676,6 +683,11 @@ fn hurt_police(
             } else if d < BLAST_RADIUS {
                 g.vel += (centre - at).normalize_or(Vec3::Y) * 12.0 + Vec3::Y * 6.0;
                 cop.flying = true;
+            }
+        }
+        for &(at, vel) in &struck.0 {
+            if at.distance(centre) < 0.9 {
+                fling = Some(vel);
             }
         }
         for car in &cars.0 {
@@ -703,6 +715,7 @@ fn hurt_police(
             commands.entity(e).try_despawn();
         }
     }
+    struck.0.clear();
 }
 
 /// Rockets (as cars count them) bring the helicopter down.

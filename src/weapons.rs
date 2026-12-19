@@ -1,6 +1,7 @@
-//! The bazooka: rockets, explosions, and what they do to everything nearby.
+//! The bazooka: rockets, explosions, and what they do to everything nearby. (The other
+//! weapons, and the wheel to choose between them, are in arsenal.rs.)
 //!
-//! F, the middle mouse button or R1 fires a rocket at whatever is under the crosshair; it
+//! With the bazooka picked, F, the middle mouse button or R1 fires a rocket at whatever is under the crosshair; it
 //! works while swinging, and needs at least one arm. A rocket explodes when it hits a
 //! building, the street, a car, a person or another player (or runs out of fuel). The
 //! blast blows a hole in buildings (see city.rs), throws and hurts people, cars and
@@ -74,6 +75,14 @@ pub(crate) struct Launcher {
     next_rocket: u32,
 }
 
+impl Launcher {
+    /// A new number for something we've fired (rockets and grenades share them).
+    pub(crate) fn next_id(&mut self) -> u32 {
+        self.next_rocket += 1;
+        self.next_rocket
+    }
+}
+
 /// A rocket fired by the police (see police.rs): it goes off when it passes close to
 /// you, as well as when it hits something.
 #[derive(Component)]
@@ -106,7 +115,7 @@ pub struct Shake(pub f32);
 
 #[derive(Component)]
 pub(crate) struct Rocket {
-    vel: Vec3,
+    pub vel: Vec3,
     age: f32,
     /// Who fired it: None for us, otherwise a remote player's id.
     owner: Option<u64>,
@@ -116,7 +125,7 @@ pub(crate) struct Rocket {
 
 /// A short-lived ball of fire or smoke that swells and fades away.
 #[derive(Component)]
-struct Fx {
+pub(crate) struct Fx {
     age: f32,
     life: f32,
     /// Largest scale, and when (as a fraction of its life) it gets there.
@@ -125,15 +134,22 @@ struct Fx {
     drift: Vec3,
 }
 
+impl Fx {
+    /// Lasts `life` seconds, swelling to `size` a fraction `peak` of the way through.
+    pub(crate) fn new(life: f32, size: f32, peak: f32, drift: Vec3) -> Fx {
+        Fx { age: 0.0, life, size, peak, drift }
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct FxAssets {
     rocket: Handle<Mesh>,
     ball: Handle<Mesh>,
-    cube: Handle<Mesh>,
+    pub cube: Handle<Mesh>,
     rocket_mat: Handle<StandardMaterial>,
     flame: Handle<StandardMaterial>,
     fire: Handle<StandardMaterial>,
-    smoke: Handle<StandardMaterial>,
+    pub smoke: Handle<StandardMaterial>,
     dark_smoke: Handle<StandardMaterial>,
 }
 
@@ -180,7 +196,7 @@ fn spawn_rocket(commands: &mut Commands, fx: &FxAssets, from: Vec3, dir: Vec3, o
     rocket
 }
 
-fn spawn_fx(commands: &mut Commands, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, at: Vec3, fx: Fx) {
+pub(crate) fn spawn_fx(commands: &mut Commands, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, at: Vec3, fx: Fx) {
     commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::from_translation(at).with_scale(Vec3::ZERO), fx));
 }
 
@@ -205,7 +221,7 @@ fn launch(commands: &mut Commands, fx: &FxAssets, launcher: &mut Launcher, outbo
 }
 
 /// Where a rocket aimed along the camera's line of sight starts, and its direction.
-fn aim_shot(city: &City, cam: &Transform, player_pos: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn aim_shot(city: &City, cam: &Transform, player_pos: Vec3) -> (Vec3, Vec3) {
     let (origin, fwd) = (cam.translation, cam.forward().as_vec3());
     let target = raycast(city, origin, fwd, 1500.0).map_or(origin + fwd * 1500.0, |t| origin + fwd * t);
     // From the shoulder, a little ahead so it clears your own body.
@@ -229,15 +245,16 @@ fn fire(
     mut shake: ResMut<Shake>,
     camera: Single<&Transform, With<Camera3d>>,
     player: Single<(&Transform, &Injuries), With<Player>>,
-    mut infamy: ResMut<crate::police::Infamy>,
+    (mut infamy, armory, wheel): (ResMut<crate::police::Infamy>, Res<crate::arsenal::Armory>, Res<crate::arsenal::Wheel>),
 ) {
     launcher.reload = (launcher.reload - time.delta_secs()).max(0.0);
     let (ptf, inj) = *player;
     let pressed = keys.just_pressed(KeyCode::KeyF)
         || (look.captured && mouse.just_pressed(MouseButton::Middle))
-        || pad.bazooka;
+        || pad.attack;
+    let holding = armory.weapon == crate::arsenal::Weapon::Bazooka && !wheel.open;
     // Firing takes at least one arm.
-    if !pressed || launcher.reload > 0.0 || inj.is_dead() || inj.arms() == 0 {
+    if !pressed || !holding || launcher.reload > 0.0 || inj.is_dead() || inj.arms() == 0 {
         return;
     }
     let (from, dir) = aim_shot(&city, &camera, ptf.translation);
@@ -249,7 +266,7 @@ fn fire(
 }
 
 /// Rockets fired, and explosions decided, by other players.
-fn incoming(
+pub(crate) fn incoming(
     mut commands: Commands,
     fx: Res<FxAssets>,
     mut inbox: ResMut<Inbox>,
@@ -257,6 +274,8 @@ fn incoming(
     mut shattered: ResMut<crate::world::Shattered>,
     mut gone: ResMut<crate::world::GoneIn>,
     rockets: Query<(Entity, &Rocket)>,
+    grenades: Query<(Entity, &crate::arsenal::Grenade)>,
+    mut shots: ResMut<crate::arsenal::ShotInbox>,
 ) {
     for (peer, ev) in inbox.0.drain(..) {
         match ev {
@@ -268,18 +287,23 @@ fn incoming(
                 if let Some((e, _)) = rockets.iter().find(|(_, r)| r.owner == Some(peer) && r.id == rocket) {
                     commands.entity(e).despawn();
                 }
+                if let Some((e, _)) = grenades.iter().find(|(_, g)| g.owner == Some(peer) && g.id == rocket) {
+                    commands.entity(e).despawn();
+                }
                 blasts.0.push(at);
             }
             // The host's wrecks and splatters (see world.rs).
             NetEvent::Wrecked { car, fling } => shattered.0.push((crate::tow::Kind::Car, car, fling)),
             NetEvent::Splatted { ped, vel } => shattered.0.push((crate::tow::Kind::Person, ped, vel)),
             NetEvent::Gone { what, id, vel } => gone.0.push((what, id, vel)),
+            // Guns, grenades and lightsabers (see arsenal.rs).
+            NetEvent::Shot { weapon, seed, from, dir } => shots.0.push((peer, weapon, seed, from, dir)),
         }
     }
 }
 
 /// Closest approach of the segment `from + dir * t` (t in 0..len) to `p`: (t, distance).
-fn segment_closest(from: Vec3, dir: Vec3, len: f32, p: Vec3) -> (f32, f32) {
+pub(crate) fn segment_closest(from: Vec3, dir: Vec3, len: f32, p: Vec3) -> (f32, f32) {
     let t = (p - from).dot(dir).clamp(0.0, len);
     (t, (from + dir * t).distance(p))
 }
@@ -660,7 +684,7 @@ fn replay_damage(
 }
 
 /// Lets go of a hook that was in a piece of building that's no longer there.
-fn loosen(grapple: &mut Grapple, city: &City) {
+pub(crate) fn loosen(grapple: &mut Grapple, city: &City) {
     let hooked = match *grapple {
         Grapple::Attached { anchor, body: None, .. } => Some(anchor),
         Grapple::Flying { target, body: None, .. } => Some(target),
