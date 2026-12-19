@@ -47,7 +47,7 @@ const MAX_HEAT: f32 = 5.99;
 /// Cops sent for each star level.
 const COPS: [usize; 6] = [0, 2, 4, 6, 9, 12];
 const COP_SPEED: f32 = 8.0;
-const COP_RANGE: f32 = 100.0;
+const COP_RANGE: f32 = 50.0;
 /// Seconds between a cop's shots, at one star and at five.
 const COP_RELOAD: (f32, f32) = (6.0, 3.5);
 const HELI_SPEED: f32 = 17.0;
@@ -55,6 +55,9 @@ const HELI_HEIGHT: f32 = 24.0;
 const HELI_RANGE: f32 = 140.0;
 const HELI_RELOAD: f32 = 2.4;
 const HELI_HEALTH: u8 = 2;
+/// How far off a police rocket can go: a steady wobble, and now and then a wild one.
+const AIM_WOBBLE: f32 = 0.16;
+const AIM_WILD: (f64, f32) = (0.25, 0.45);
 /// Seconds between reinforcements arriving.
 const ARRIVE_EVERY: f32 = 0.8;
 /// A death this soon after a police rocket went off nearby was the police's doing.
@@ -364,6 +367,15 @@ fn next_node(here: IVec2, goal: Vec3, rng: &mut impl Rng) -> IVec2 {
 }
 
 /// Can they see you?
+/// Throw an aimed direction off: police aim is shaky, and sometimes way off.
+fn haywire(dir: Vec3, rng: &mut impl Rng) -> Vec3 {
+    let mut off = Vec3::new(rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0)) * AIM_WOBBLE;
+    if rng.random_bool(AIM_WILD.0) {
+        off += Vec3::new(rng.random_range(-1.0..1.0), rng.random_range(-0.5..1.0), rng.random_range(-1.0..1.0)) * AIM_WILD.1;
+    }
+    (dir + off).normalize_or(dir)
+}
+
 fn sees(city: &City, from: Vec3, to: Vec3) -> bool {
     let d = to - from;
     let len = d.length();
@@ -496,10 +508,9 @@ fn run_cops(
                     cop.fired = FIRE_FOR;
                     let face = Vec3::new(-cop.yaw.sin(), 0.0, -cop.yaw.cos());
                     let from = pos + Vec3::Y * 1.6 + face * 0.9;
-                    // Lead you a little, and miss a little.
+                    // Lead you a little, and miss a lot.
                     let lead = target + p.vel * (dist / 60.0) * 0.5;
-                    let spread = Vec3::new(rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0)) * 0.04;
-                    let dir = ((lead - from).normalize_or(face) + spread).normalize();
+                    let dir = haywire((lead - from).normalize_or(face), &mut rng);
                     let rocket = weapons::fire_npc(&mut commands, &fx, &mut launcher, &mut outbox, from, dir);
                     blame.rockets.insert(rocket, from);
                 }
@@ -585,7 +596,7 @@ fn fly_heli(
                 h.reload = HELI_RELOAD * rng.random_range(0.8..1.2);
                 let from = pos - Vec3::Y * 1.6 + Vec3::new(-h.yaw.sin(), 0.0, -h.yaw.cos()) * 2.5;
                 let lead = target + p.vel * (dist / 60.0) * 0.5;
-                let dir = (lead - from).normalize_or(Vec3::NEG_Y);
+                let dir = haywire((lead - from).normalize_or(Vec3::NEG_Y), &mut rng);
                 let rocket = weapons::fire_npc(&mut commands, &fx, &mut launcher, &mut outbox, from, dir);
                 blame.rockets.insert(rocket, from);
             }
