@@ -1,11 +1,13 @@
 //! Grapple City: a low-fi prototype of swinging through a city with a grappling hook.
 //!
 //! Controls:
-//!   Mouse        look around (click the window to capture the mouse, Esc to release)
+//!   Mouse        look around (click the window to capture the mouse)
+//!   Esc          pause menu (settings; the game keeps running), see menu.rs
 //!   Arrow keys   look around (works even where the mouse can't be captured)
 //!   F11          toggle fullscreen
 //!   Left mouse   fire the grappling hook at the crosshair; hold to stay attached, release to let go
 //!   Right mouse  reel the rope in while attached
+//!   V / mouse back button  web zip: get pulled fast to the crosshair (see zip.rs)
 //!   W A S D      run on the ground, steer in the air, pump your swing while attached
 //!   Shift        sprint on the ground
 //!   Space        jump; on a wall, wall jump
@@ -35,15 +37,19 @@ mod city;
 mod debris;
 mod facade;
 mod injury;
+mod menu;
 mod net;
 mod pad;
 mod pedestrians;
+mod settings;
+mod shadows;
 mod sky;
 mod streets;
 mod traffic;
 mod tricks;
 mod voxels;
 mod wallrun;
+mod zip;
 mod tow;
 mod weapons;
 
@@ -127,6 +133,10 @@ fn main() {
             anim::AnimPlugin,
             sky::SkyPlugin,
             tricks::TricksPlugin,
+            settings::SettingsPlugin,
+            menu::MenuPlugin,
+            shadows::ShadowsPlugin,
+            zip::ZipPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -146,6 +156,7 @@ fn main() {
                 update_camera,
                 update_visuals,
                 update_hud,
+                update_help,
             )
                 .chain(),
         )
@@ -567,6 +578,10 @@ struct PlayerBody;
 #[derive(Component)]
 struct Rope;
 
+/// The web zip's strand (see zip.rs), drawn alongside the grappling rope.
+#[derive(Component)]
+struct ZipStrand;
+
 #[derive(Component)]
 struct Hook;
 
@@ -575,6 +590,18 @@ struct Crosshair;
 
 #[derive(Component)]
 struct SpeedText;
+
+/// The controls list, shown with the pause menu (or a one-line hint before the mouse is
+/// captured).
+#[derive(Component)]
+struct HelpText;
+
+const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
+     RMB: reel in | V / mouse back: web zip | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
+     Controller: L stick move | R stick look | R2 grapple | L2 web zip | Circle reel | X jump | L1/L3 sprint | \
+     R1 bazooka | Triangle respawn | Options menu\n\
+     Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";
+const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
 
 #[derive(Resource, Default)]
 enum Grapple {
@@ -678,6 +705,13 @@ fn setup_player(
 
     commands.spawn((
         Rope,
+        Mesh3d(parts.rope.clone()),
+        MeshMaterial3d(parts.rope_mat.clone()),
+        Transform::default(),
+        Visibility::Hidden,
+    ));
+    commands.spawn((
+        ZipStrand,
         Mesh3d(parts.rope.clone()),
         MeshMaterial3d(parts.rope_mat.clone()),
         Transform::default(),
@@ -953,13 +987,8 @@ fn setup_hud(mut commands: Commands, target: Res<SceneTarget>) {
         BackgroundColor(Color::WHITE),
     ));
     commands.spawn((
-        Text::new(
-            "Click to capture mouse (Esc releases) | Mouse / arrows: look | LMB hold: grapple | \
-             RMB: reel in | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
-             Controller: L stick move | R stick look | R2 grapple | L2 reel | X jump | L1/L3 sprint | \
-             R1 bazooka | Triangle respawn\n\
-             Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister",
-        ),
+        HelpText,
+        Text::new(HINT),
         TextFont {
             font_size: FontSize::Px(14.0),
             ..default()
@@ -995,7 +1024,6 @@ fn capture_mouse(
     mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
     mut look: ResMut<MouseLook>,
 ) {
     if mouse.just_pressed(MouseButton::Left) && !look.captured {
@@ -1008,7 +1036,8 @@ fn capture_mouse(
         // The click that captures the mouse shouldn't also fire the hook.
         mouse.clear_just_pressed(MouseButton::Left);
     }
-    if keys.just_pressed(KeyCode::Escape) || !window.focused {
+    // Esc opens the pause menu, which lets go of the mouse itself (menu.rs).
+    if !window.focused {
         look.captured = false;
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
@@ -1023,6 +1052,7 @@ fn camera_look(
     window: Single<&Window, With<PrimaryWindow>>,
     mut look: ResMut<MouseLook>,
     mut rig: ResMut<CamRig>,
+    settings: Res<settings::Settings>,
 ) {
     let dt = time.delta_secs();
     let mut turn = Vec2::ZERO; // radians: x = yaw left, y = pitch up
@@ -1033,9 +1063,10 @@ fn camera_look(
     turn.y += axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * KEY_LOOK_SPEED * dt;
 
     // Right stick, with a squared response for fine aiming near the centre.
+    let invert = if settings.invert_y { -1.0 } else { 1.0 };
     let stick = pad.look * pad.look.length();
-    turn.x -= stick.x * PAD_LOOK_SPEED * dt;
-    turn.y += stick.y * PAD_LOOK_SPEED * dt;
+    turn.x -= stick.x * PAD_LOOK_SPEED * settings.pad_look * dt;
+    turn.y += stick.y * PAD_LOOK_SPEED * settings.pad_look * invert * dt;
 
     let cursor_pos = window.cursor_position();
     if look.captured {
@@ -1046,7 +1077,7 @@ fn camera_look(
                 delta = now - before;
             }
         }
-        turn -= delta * MOUSE_SENS;
+        turn -= delta * Vec2::new(1.0, invert) * MOUSE_SENS * settings.mouse_sens;
 
         // Without a working pointer lock the cursor eventually hits the screen edge
         // and stops moving; keep turning while it sits there.
@@ -1457,6 +1488,7 @@ fn update_camera(
     player: Single<(&Transform, &Player), Without<Camera3d>>,
     camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
     shake: Res<weapons::Shake>,
+    settings: Res<settings::Settings>,
 ) {
     let (ptf, p) = *player;
     let (mut ctf, mut proj) = camera.into_inner();
@@ -1493,7 +1525,7 @@ fn update_camera(
 
     // Widen the field of view with speed for a sense of velocity.
     if let Projection::Perspective(ref mut persp) = *proj {
-        let want_fov = (70.0 + 20.0 * (speed / MAX_SPEED)).to_radians();
+        let want_fov = (settings.fov + 20.0 * (speed / MAX_SPEED)).to_radians();
         persp.fov += (want_fov - persp.fov) * (4.0 * dt).min(1.0);
     }
 }
@@ -1501,13 +1533,21 @@ fn update_camera(
 fn update_visuals(
     time: Res<Time>,
     grapple: Res<Grapple>,
+    zip: Res<zip::WebZip>,
     rig: Res<CamRig>,
     player: Single<(&Transform, &Player)>,
     mut body: Single<&mut Transform, (With<PlayerBody>, Without<Player>)>,
-    mut rope: Single<(&mut Transform, &mut Visibility), (With<Rope>, Without<Player>, Without<PlayerBody>)>,
+    mut rope: Single<
+        (&mut Transform, &mut Visibility),
+        (With<Rope>, Without<ZipStrand>, Without<Player>, Without<PlayerBody>),
+    >,
+    mut strand: Single<
+        (&mut Transform, &mut Visibility),
+        (With<ZipStrand>, Without<Rope>, Without<Hook>, Without<Player>, Without<PlayerBody>),
+    >,
     mut hook: Single<
         (&mut Transform, &mut Visibility),
-        (With<Hook>, Without<Rope>, Without<Player>, Without<PlayerBody>),
+        (With<Hook>, Without<Rope>, Without<ZipStrand>, Without<Player>, Without<PlayerBody>),
     >,
     avatar: Query<&anim::PipAvatar>,
     body_children: Single<&Children, With<PlayerBody>>,
@@ -1516,6 +1556,7 @@ fn update_visuals(
 
     // Body orientation: lean along the rope while swinging, face the motion otherwise.
     let up = match *grapple {
+        _ if zip.target.is_some() => (zip.target.unwrap() - ptf.translation).normalize_or(Vec3::Y),
         Grapple::Attached { anchor, .. } => (anchor - ptf.translation).normalize_or(Vec3::Y),
         // Lean away from the wall, feet towards it.
         _ => match p.wall.running_on() {
@@ -1535,28 +1576,44 @@ fn update_visuals(
     let t = (10.0 * time.delta_secs()).min(1.0);
     body.rotation = body.rotation.slerp(target, t);
 
-    // Rope and hook, the rope coming out of Pip's (animated) right hand.
+    // The grappling rope and hook come out of Pip's (animated) right hand. The zip strand
+    // does too when it's the only web out; alongside the rope, it comes from the left.
+    let pip = body_children.iter().find_map(|c| avatar.get(c).ok());
+    let body_world = ptf.mul_transform(**body);
+    let right_hand = pip_hand(&body_world, pip);
     let hook_pos = match *grapple {
         Grapple::Idle => None,
         Grapple::Flying { pos, .. } => Some(pos),
         Grapple::Attached { anchor, .. } => Some(anchor),
     };
     if let Some(end) = hook_pos {
-        let pip = body_children.iter().find_map(|c| avatar.get(c).ok());
-        let hand = pip_hand(&ptf.mul_transform(**body), pip);
         *rope.1 = Visibility::Visible;
-        *rope.0 = rope_transform(hand, end);
+        *rope.0 = rope_transform(right_hand, end);
         *hook.1 = Visibility::Visible;
         hook.0.translation = end;
     } else {
         *rope.1 = Visibility::Hidden;
         *hook.1 = Visibility::Hidden;
     }
+    if let Some(end) = zip.target {
+        let hand = if hook_pos.is_none() {
+            right_hand
+        } else {
+            // Mirror the right hand across Pip's middle (the model is symmetrical).
+            let mirrored = pip.and_then(|a| a.hand_local).map(|h| Vec3::new(-h.x, h.y, h.z));
+            mirrored.map_or(right_hand, |h| body_world.mul_transform(pip_model_transform()).transform_point(h))
+        };
+        *strand.1 = Visibility::Visible;
+        *strand.0 = rope_transform(hand, end);
+    } else {
+        *strand.1 = Visibility::Hidden;
+    }
 }
 
 fn update_hud(
     aim: Res<Aim>,
     grapple: Res<Grapple>,
+    zip: Res<zip::WebZip>,
     player: Single<&Player>,
     knocked: Res<pedestrians::KnockCount>,
     mayhem: Res<debris::Mayhem>,
@@ -1565,7 +1622,8 @@ fn update_hud(
     tricks: Res<tricks::TrickState>,
     diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut crosshair: Single<&mut BackgroundColor, With<Crosshair>>,
-    mut text: Single<&mut Text, With<SpeedText>>,
+    mut text: Single<&mut Text, (With<SpeedText>, Without<HelpText>)>,
+    menu: Res<menu::Menu>,
 ) {
     crosshair.0 = if aim.0.is_some() {
         Color::srgb(0.3, 1.0, 0.4)
@@ -1573,11 +1631,17 @@ fn update_hud(
         Color::srgba(1.0, 1.0, 1.0, 0.5)
     };
     let state = match *grapple {
+        Grapple::Idle if zip.active() => "zipping",
         Grapple::Idle if player.wall.running_on().is_some() => "wall running",
         Grapple::Idle => "free",
         Grapple::Flying { .. } => "hook out",
         Grapple::Attached { body: Some(h), .. } => h.label(),
         Grapple::Attached { .. } => "swinging",
+    };
+    let state = if zip.active() && !matches!(*grapple, Grapple::Idle) {
+        format!("zipping + {state}")
+    } else {
+        state.to_string()
     };
     let fps = diagnostics
         .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FPS)
@@ -1587,7 +1651,11 @@ fn update_hud(
         Some(net) => format!("players: {}", net.peer_count() + 1),
         None => "offline".into(),
     };
-    let mut hud = format!(
+    // The stats line only shows with the pause menu; trick and injury news always do.
+    let mut hud = if !menu.open {
+        String::new()
+    } else {
+        format!(
         "{:>3.0} m/s  |  {}  |  tricks: {}  |  knocked down: {}  |  splattered: {}  |  cars wrecked: {}  |  deaths: {}  |  {}  |  {:.0} fps",
         player.vel.length(),
         state,
@@ -1598,12 +1666,37 @@ fn update_hud(
         mayhem.deaths,
         online,
         fps
-    );
+        )
+    };
     if let Some(status) = injuries.describe() {
         hud = format!("{status}\n{hud}");
     }
     if let Some((name, _)) = tricks.banner {
         hud = format!("*** {name} ***\n{hud}");
     }
-    text.0 = hud;
+    text.0 = hud.trim_end().to_string();
+}
+
+/// The controls list shows with the pause menu. Otherwise just a hint, until the mouse is
+/// captured or a controller is plugged in.
+fn update_help(
+    menu: Res<menu::Menu>,
+    look: Res<MouseLook>,
+    gamepads: Query<(), With<Gamepad>>,
+    help: Single<(&mut Text, &mut Visibility), (With<HelpText>, Without<SpeedText>)>,
+) {
+    let (mut text, mut vis) = help.into_inner();
+    let want = if menu.open {
+        Some(HELP)
+    } else if !look.captured && gamepads.is_empty() {
+        Some(HINT)
+    } else {
+        None
+    };
+    *vis = if want.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+    if let Some(want) = want {
+        if text.0 != want {
+            text.0 = want.to_string();
+        }
+    }
 }

@@ -64,16 +64,18 @@ cargo test
 
 | Input        | Action                                                        |
 |----------------------|---------------------------------------------------------|
-| Mouse        | Look around (click to capture the mouse, Esc to release)      |
+| Mouse        | Look around (click to capture the mouse)                      |
 | Arrow keys   | Look around                                                   |
 | Left mouse   | Fire the grappling hook; hold to stay attached                |
 | Right mouse  | Reel the rope in                                              |
+| V or mouse back button | Web zip (see below)                                 |
 | W A S D      | Run, steer in the air, pump your swing                        |
 | Shift        | Sprint                                                        |
 | Space        | Jump; wall jump while wall running                            |
 | F or middle mouse | Fire the bazooka (works while swinging)                  |
 | R            | Respawn                                                       |
 | F11          | Toggle fullscreen                                             |
+| Esc          | Pause menu (see below)                                        |
 
 ### Controller
 
@@ -86,12 +88,38 @@ capture is needed.
 | Left stick   | Run, steer in the air, pump your swing (analog)               |
 | Right stick  | Look around                                                   |
 | R2           | Fire the grappling hook; hold to stay attached                |
-| L2           | Reel the rope in                                              |
+| L2           | Web zip (see below)                                           |
+| Circle       | Reel the rope in                                              |
 | Cross (X)    | Jump; wall jump; let go of the rope in the air                |
 | L1 or L3     | Sprint                                                        |
 | R1           | Fire the bazooka                                              |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
+| Options      | Pause menu                                                    |
+
+### Web zip
+
+Pip's second web ability (L2, or V / the mouse's back thumb button). It shoots a strand
+at the crosshair and pulls Pip along it in a straight line at up to 50 m/s, stops just
+short of where it stuck, then flings Pip up and onward. Use it to get onto a roof, cross
+a street in one go, or get out of a bad swing. Pip is shielded from crash injuries while
+zipping. It needs an arm and recharges for a second. It works alongside the grappling
+hook: web a pedestrian, then zip off and drag them along behind you (a rope tied to a
+building pays out instead). Jump to let go early. `GRAPPLE_AUTOPILOT_TEST=zip` (and
+`zipdrag`, which hooks a pedestrian first)
+zips up to a wall and saves a screenshot.
+
+### Pause menu
+
+Esc (or Options on a controller) opens the menu. The game is multiplayer, so it doesn't
+stop time: the world keeps going while you're in it, and Pip just stands there. It has
+mouse sensitivity, controller look speed, invert look, field of view, shadow quality and
+fullscreen, plus
+Resume and Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
+Cross to pick, Esc or Circle to go back; or point and click. Settings are saved to
+`settings.txt` in the folder you run the game from. The controls list and the stats line
+(speed, tricks, mayhem counts, fps) only show while the menu is open; trick names and
+lost limbs still pop up during play.
 
 ### Air tricks
 
@@ -118,6 +146,15 @@ downloadable skies come in). The game turns it into a cubemap when it starts and
 the fog to the colour just above the horizon. Swap in any other 2:1 PNG to change it;
 if the file is missing the game falls back to a flat sky. `cargo run` finds `assets/` in
 the project folder; to run the `.exe` on its own, keep an `assets/` folder next to it.
+
+## Shadows
+
+The sun casts realtime shadows (Bevy's cascaded shadow maps), set in the pause menu:
+**Off**, **Low** (1024 px, one cascade, 60 m), **Medium** (2048 px, two cascades, 140 m;
+the default) or **High** (4096 px, four cascades, 260 m). On a software renderer they
+start off. The city is normally drawn unlit with its lighting baked in, which can't
+receive shadows, so with shadows on its materials switch to lit and the sun and ambient
+light are rebalanced to look the same (see `src/shadows.rs`).
 
 ## Player model
 
@@ -159,6 +196,17 @@ The source is `art/animals.blend`. Its text blocks rebuild everything: run
 then export each `<Animal>_Rig` with its collection to `assets/animals/<animal>.glb`
 (animation mode "NLA Tracks").
 
+## Cars
+
+Traffic is a mix of six low-poly models: sedan, taxi (always yellow, with a roof sign),
+hatchback, pickup, minibus van and a wedge-shaped sports car with a spoiler. Each part is
+its own glTF node named `<Car>_<Part>`, and the game colours it by name: the **Body** gets
+a random paint, and Glass, Trim, Light (headlights), Tail (tail lights), Wheel and Sign
+get shared materials. Each model has its own collision box (`MODELS` in `traffic.rs`).
+
+The source is `art/cars.blend`. Its `cars.py` text block rebuilds every car; then export
+each collection to `assets/cars/<car>.glb`.
+
 ## Destruction
 
 - **You:** crash into a building, car or person too fast and a limb comes off; much too
@@ -168,7 +216,7 @@ then export each `<Animal>_Rig` with its collection to `assets/animals/<animal>.
   with none you crawl; with no arms you can't use the grappling hook.
 - **Pedestrians** break apart from one very hard hit, or after being knocked down
   (or slammed into walls or the street) three times. Someone new appears elsewhere.
-- **Cars** lose wheels and their cabin when rammed, and break up completely with enough
+- **Cars** lose wheels, windows and roof signs when rammed, and break up completely with enough
   damage. A replacement drives in elsewhere a few seconds later.
 - **Bazooka:** rockets fly where the crosshair points and explode on whatever they hit.
   The blast knocks down or splatters people, wrecks cars, and throws you (and injures

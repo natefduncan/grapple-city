@@ -715,6 +715,13 @@ pub struct CityMaterials {
     styles: [Handle<StandardMaterial>; 3],
 }
 
+impl CityMaterials {
+    /// Every material the city is drawn with.
+    pub fn all(&self) -> impl Iterator<Item = &Handle<StandardMaterial>> {
+        [&self.plain, &self.shop].into_iter().chain(&self.styles)
+    }
+}
+
 /// A mesh showing (part of) one block's buildings.
 #[derive(Component)]
 pub struct LotMesh(usize);
@@ -786,7 +793,9 @@ pub fn setup_city(
             shadow_maps_enabled: false,
             ..default()
         },
-        Transform::from_xyz(0.0, 100.0, 0.0).looking_at(Vec3::new(-0.6, 0.0, -0.3), Vec3::Y),
+        // Shadows are switched on, and the light levels set, by shadows.rs.
+        crate::shadows::Sun,
+        crate::shadows::sun_transform(),
     ));
 }
 

@@ -7,12 +7,14 @@
 //!   Left stick    move / steer in the air / pump your swing
 //!   Right stick   look around
 //!   R2            fire the grappling hook; hold to stay attached
-//!   L2            reel the rope in
+//!   L2            web zip (see zip.rs)
+//!   Circle        reel the rope in
 //!   R1            fire the bazooka
 //!   Cross         jump; wall jump; let go of the rope in the air
 //!   L1 or L3      sprint
 //!   Triangle      respawn
 //!   Share         toggle fullscreen
+//!   Options       pause menu (see menu.rs)
 //!   D-pad up      air trick: Lily Pad Flip      (see tricks.rs)
 //!   D-pad L / R   air trick: Starfish Roll
 //!   D-pad down    air trick: Tadpole Twister
@@ -41,6 +43,8 @@ pub struct Pad {
     pub fire_just_pressed: bool,
     pub fire_just_released: bool,
     pub reel: bool,
+    /// Just pressed: the web zip.
+    pub zip: bool,
     pub bazooka: bool,
     pub jump: bool,
     pub sprint: bool,
@@ -60,7 +64,7 @@ fn deadzone(v: Vec2) -> Vec2 {
     v / len * scaled
 }
 
-fn read_pads(
+pub(crate) fn read_pads(
     gamepads: Query<&Gamepad>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut pad: ResMut<Pad>,
@@ -75,7 +79,8 @@ fn read_pads(
         pad.look += deadzone(g.right_stick());
         pad.fire_just_pressed |= g.just_pressed(GamepadButton::RightTrigger2);
         pad.fire_just_released |= g.just_released(GamepadButton::RightTrigger2);
-        pad.reel |= g.pressed(GamepadButton::LeftTrigger2);
+        pad.reel |= g.pressed(GamepadButton::East);
+        pad.zip |= g.just_pressed(GamepadButton::LeftTrigger2);
         pad.bazooka |= g.just_pressed(GamepadButton::RightTrigger);
         pad.jump |= g.just_pressed(GamepadButton::South);
         pad.sprint |= g.pressed(GamepadButton::LeftTrigger) || g.pressed(GamepadButton::LeftThumb);

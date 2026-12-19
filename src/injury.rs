@@ -106,6 +106,11 @@ impl Injuries {
         self.has(LEFT_LEG) as u32 + self.has(RIGHT_LEG) as u32
     }
 
+    /// Ignore crash injuries for at least `secs` seconds.
+    pub fn shield(&mut self, secs: f32) {
+        self.shield = self.shield.max(secs);
+    }
+
     pub fn arms(&self) -> u32 {
         self.has(LEFT_ARM) as u32 + self.has(RIGHT_ARM) as u32
     }
