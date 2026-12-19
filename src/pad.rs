@@ -8,13 +8,14 @@
 //!   Right stick   look around
 //!   R2            fire the grappling hook; hold to stay attached
 //!   L2            reel the rope in
+//!   R1            fire the bazooka
 //!   Cross         jump; wall jump; let go of the rope in the air
-//!   L1 or L3      sprint
+//!   L1 or L3      sprint (on the ground)
 //!   Triangle      respawn
 //!   Share         toggle fullscreen
 //!   Square        air trick: Lily Pad Flip      (see tricks.rs)
 //!   Circle        air trick: Starfish Roll
-//!   R1            air trick: Tadpole Twister
+//!   L1            air trick: Tadpole Twister (in the air, where sprint does nothing)
 
 use bevy::{input::InputSystems, prelude::*, window::PrimaryWindow};
 
@@ -40,6 +41,7 @@ pub struct Pad {
     pub fire_just_pressed: bool,
     pub fire_just_released: bool,
     pub reel: bool,
+    pub bazooka: bool,
     pub jump: bool,
     pub sprint: bool,
     pub respawn: bool,
@@ -74,13 +76,14 @@ fn read_pads(
         pad.fire_just_pressed |= g.just_pressed(GamepadButton::RightTrigger2);
         pad.fire_just_released |= g.just_released(GamepadButton::RightTrigger2);
         pad.reel |= g.pressed(GamepadButton::LeftTrigger2);
+        pad.bazooka |= g.just_pressed(GamepadButton::RightTrigger);
         pad.jump |= g.just_pressed(GamepadButton::South);
         pad.sprint |= g.pressed(GamepadButton::LeftTrigger) || g.pressed(GamepadButton::LeftThumb);
         pad.respawn |= g.just_pressed(GamepadButton::North);
         pad.fullscreen |= g.just_pressed(GamepadButton::Select);
         pad.trick[0] |= g.just_pressed(GamepadButton::West);
         pad.trick[1] |= g.just_pressed(GamepadButton::East);
-        pad.trick[2] |= g.just_pressed(GamepadButton::RightTrigger);
+        pad.trick[2] |= g.just_pressed(GamepadButton::LeftTrigger);
     }
     pad.move_dir = pad.move_dir.clamp_length_max(1.0);
     pad.look = pad.look.clamp_length_max(1.0);

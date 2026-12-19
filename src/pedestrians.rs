@@ -158,7 +158,7 @@ impl Pedestrian {
 
     /// Sends this pedestrian flying with velocity `vel` after a hit of speed `impact`.
     /// Returns true if they were standing (i.e. this is a new knockdown).
-    fn knock(&mut self, vel: Vec3, impact: f32) -> bool {
+    pub(crate) fn knock(&mut self, vel: Vec3, impact: f32) -> bool {
         let was_up = !matches!(self.state, PedState::Knocked { .. });
         let flat = Vec3::new(vel.x, 0.0, vel.z).normalize_or(Vec3::X);
         self.vel = vel;
@@ -170,6 +170,36 @@ impl Pedestrian {
         };
         self.hurt(impact);
         was_up
+    }
+
+    /// How fast they're moving (about zero while walking or getting up).
+    pub(crate) fn velocity(&self) -> Vec3 {
+        match self.state {
+            PedState::Knocked { .. } => self.vel,
+            _ => Vec3::ZERO,
+        }
+    }
+
+    /// Pulled by a grappling hook (see tow.rs): changes their velocity by `dv`, taking
+    /// them off their feet if need be. A tug isn't a hit; what they slam into is.
+    pub(crate) fn tug(&mut self, dv: Vec3) {
+        match &mut self.state {
+            PedState::Knocked { timer, .. } => {
+                self.vel += dv;
+                if dv.length() > 0.3 {
+                    *timer = 0.0; // can't get up while being dragged about
+                }
+            }
+            _ => {
+                let flat = Vec3::new(dv.x, 0.0, dv.z).normalize_or(Vec3::X);
+                self.vel = dv;
+                self.state = PedState::Knocked {
+                    timer: 0.0,
+                    spin_axis: flat.cross(Vec3::NEG_Y).normalize_or(Vec3::Z),
+                    landed: false,
+                };
+            }
+        }
     }
 }
 

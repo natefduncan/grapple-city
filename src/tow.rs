@@ -1,0 +1,357 @@
+//! Grappling people and cars.
+//!
+//! The hook can catch a person or a car as well as a building. The rope then joins two
+//! bodies rather than tying you to a fixed point: when it goes taut, both ends are pulled
+//! together, the lighter one more. A person is lighter than you, so you can yank them off
+//! their feet, reel them in, and swing them into things; a car is much heavier, so mostly
+//! it drags you (hook a passing car for a ride), though a car you pull on leaves the
+//! traffic and becomes a loose body you can tow.
+//!
+//! `simulate` (main.rs) does the rope physics and adds up what the rope did to the other
+//! end in `Hooked::tug` and `Hooked::pull`; `apply` passes that on to the person or car.
+//! `track` keeps the hook stuck to them as they move, and drops it if they're destroyed.
+
+use bevy::prelude::*;
+
+use crate::{
+    city::ray_aabb,
+    pedestrians::Pedestrian,
+    traffic::{Car, CAR_HALF},
+    Grapple,
+};
+
+/// Masses relative to the player's.
+const PERSON_MASS: f32 = 0.6;
+const CAR_MASS: f32 = 8.0;
+/// People are thin: aim at a ball this big around them.
+const PERSON_AIM_RADIUS: f32 = 0.7;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Person,
+    Car,
+}
+
+/// Something the hook can catch, and where on it (relative to its Transform).
+#[derive(Clone, Copy, Debug)]
+pub struct Body {
+    pub entity: Entity,
+    pub kind: Kind,
+    pub local: Vec3,
+}
+
+/// The other end of a rope hooked onto a person or a car.
+#[derive(Clone, Copy, Debug)]
+pub struct Hooked {
+    pub body: Body,
+    /// Their velocity, kept up to date through the physics substeps.
+    pub vel: Vec3,
+    /// How much of a rope correction falls on the player (the rest on them).
+    pub share: f32,
+    /// What the rope did to them this frame: velocity change and displacement.
+    pub tug: Vec3,
+    pub pull: Vec3,
+}
+
+impl Hooked {
+    pub fn new(body: Body) -> Self {
+        let mass = match body.kind {
+            Kind::Person => PERSON_MASS,
+            Kind::Car => CAR_MASS,
+        };
+        Self {
+            body,
+            vel: Vec3::ZERO,
+            share: mass / (1.0 + mass),
+            tug: Vec3::ZERO,
+            pull: Vec3::ZERO,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.body.kind {
+            Kind::Person => "got someone",
+            Kind::Car => "towing",
+        }
+    }
+}
+
+/// The nearest person or car along a ray, within `reach`: (distance, what was hit).
+pub fn raycast_bodies(
+    origin: Vec3,
+    dir: Vec3,
+    reach: f32,
+    cars: &Query<(Entity, &Transform), With<Car>>,
+    peds: &Query<(Entity, &Transform), With<Pedestrian>>,
+) -> Option<(f32, Body)> {
+    let mut best: Option<(f32, Body)> = None;
+    let mut consider = |t: f32, body: Body| {
+        if t <= reach && best.is_none_or(|(b, _)| t < b) {
+            best = Some((t, body));
+        }
+    };
+    for (entity, tf) in cars {
+        // The car's box, in its own frame: its Transform sits on the street.
+        let inv = tf.rotation.inverse();
+        let o = inv * (origin - tf.translation);
+        let d = inv * dir;
+        let half = CAR_HALF;
+        if let Some(t) = ray_aabb(o, d, Vec3::new(-half.x, 0.0, -half.z), Vec3::new(half.x, half.y * 2.0, half.z)) {
+            consider(t, Body { entity, kind: Kind::Car, local: o + d * t });
+        }
+    }
+    for (entity, tf) in peds {
+        let oc = origin - tf.translation;
+        let b = oc.dot(dir);
+        let disc = b * b - (oc.length_squared() - PERSON_AIM_RADIUS * PERSON_AIM_RADIUS);
+        if disc >= 0.0 {
+            let t = -b - disc.sqrt();
+            if t > 0.0 {
+                consider(t, Body { entity, kind: Kind::Person, local: Vec3::ZERO });
+            }
+        }
+    }
+    best
+}
+
+/// Moves the hook along with whoever it's in, before the physics runs. Lets go if
+/// they've been destroyed.
+pub fn track(
+    mut grapple: ResMut<Grapple>,
+    peds: Query<(&Transform, &Pedestrian)>,
+    cars: Query<(&Transform, &Car), Without<Pedestrian>>,
+) {
+    let body = match &*grapple {
+        Grapple::Flying { body: Some(h), .. } | Grapple::Attached { body: Some(h), .. } => h.body,
+        _ => return,
+    };
+    let found = match body.kind {
+        Kind::Person => peds.get(body.entity).ok().map(|(tf, p)| (tf.translation + tf.rotation * body.local, p.velocity())),
+        Kind::Car => cars.get(body.entity).ok().map(|(tf, c)| (tf.translation + tf.rotation * body.local, c.velocity())),
+    };
+    let Some((at, vel)) = found else {
+        *grapple = Grapple::Idle;
+        return;
+    };
+    match &mut *grapple {
+        Grapple::Flying { target: point, body: Some(h), .. } | Grapple::Attached { anchor: point, body: Some(h), .. } => {
+            *point = at;
+            h.vel = vel;
+            h.tug = Vec3::ZERO;
+            h.pull = Vec3::ZERO;
+        }
+        _ => {}
+    }
+}
+
+/// Hands what the rope did this frame on to the person or car at the other end.
+pub fn apply(
+    mut grapple: ResMut<Grapple>,
+    mut peds: Query<(&mut Transform, &mut Pedestrian)>,
+    mut cars: Query<(&mut Transform, &mut Car), Without<Pedestrian>>,
+) {
+    let Grapple::Attached { body: Some(h), .. } = &mut *grapple else {
+        return;
+    };
+    if h.tug == Vec3::ZERO && h.pull == Vec3::ZERO {
+        return;
+    }
+    match h.body.kind {
+        Kind::Person => {
+            if let Ok((mut tf, mut ped)) = peds.get_mut(h.body.entity) {
+                tf.translation += h.pull;
+                ped.tug(h.tug);
+            }
+        }
+        Kind::Car => {
+            if let Ok((mut tf, mut car)) = cars.get_mut(h.body.entity) {
+                tf.translation += h.pull;
+                let lever = tf.rotation * (h.body.local - Vec3::Y * CAR_HALF.y);
+                car.tow(h.tug, lever);
+            }
+        }
+    }
+    h.tug = Vec3::ZERO;
+    h.pull = Vec3::ZERO;
+}
+
+/// Autopilot test "tow" (GRAPPLE_AUTOPILOT_TEST=tow): hooks a person and swings them
+/// about, then hooks a passing car and pulls on it. Logs what happened and saves
+/// screenshots.
+#[allow(clippy::too_many_arguments)]
+pub fn debug_tow(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut rig: ResMut<crate::CamRig>,
+    mut grapple: ResMut<Grapple>,
+    peds: Query<(Entity, &Transform, &Pedestrian), Without<crate::Player>>,
+    cars: Query<(Entity, &Transform, &Car), (Without<crate::Player>, Without<Pedestrian>)>,
+    mut player: Single<(&mut crate::Player, &mut Transform), (Without<Pedestrian>, Without<Car>)>,
+    mut picked: Local<Option<(Entity, Vec3)>>,
+    mut stage: Local<u32>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(dir) = std::env::var("GRAPPLE_AUTOPILOT") else {
+        return;
+    };
+    if std::env::var("GRAPPLE_AUTOPILOT_TEST").as_deref() != Ok("tow") {
+        return;
+    }
+    let shot = |commands: &mut Commands, name: &str| {
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/shot_{name}.png")));
+    };
+    let t = time.elapsed_secs();
+    let (ref mut p, ref mut tf) = *player;
+    let look_at = |rig: &mut crate::CamRig, from: Vec3, at: Vec3| {
+        let look = at - from;
+        rig.yaw = (-look.x).atan2(-look.z);
+        rig.pitch = 0.2;
+    };
+    match *stage {
+        0 if t > 1.5 => {
+            // Someone walking on a sidewalk near the middle of the city.
+            let Some((e, ptf, _)) = peds
+                .iter()
+                .filter(|(_, _, p)| p.velocity() == Vec3::ZERO)
+                .min_by(|a, b| a.1.translation.length().total_cmp(&b.1.translation.length()))
+            else {
+                info!("tow test: nobody to hook");
+                *stage = 20;
+                return;
+            };
+            let at = ptf.translation;
+            // Stand in the street beside them, 12 m off.
+            let side = if at.x.rem_euclid(crate::BLOCK_SIZE) < crate::BLOCK_SIZE * 0.5 { -1.0 } else { 1.0 };
+            tf.translation = Vec3::new(at.x + side * 12.0, 1.0, at.z);
+            p.vel = Vec3::ZERO;
+            look_at(&mut rig, tf.translation, at);
+            *grapple = Grapple::Flying {
+                pos: tf.translation + Vec3::Y * 0.8,
+                target: at,
+                body: Some(Hooked::new(Body { entity: e, kind: Kind::Person, local: Vec3::ZERO })),
+            };
+            *picked = Some((e, at));
+            info!("tow test: hooking the person at {at} from {}", tf.translation);
+            *stage = 1;
+        }
+        1 if t > 2.2 => {
+            let (e, start) = picked.unwrap();
+            let Ok((_, ptf, ped)) = peds.get(e) else {
+                info!("tow test: the person is gone");
+                *stage = 20;
+                return;
+            };
+            let state = match *grapple {
+                Grapple::Attached { body: Some(_), .. } => "attached to them",
+                Grapple::Attached { .. } => "attached to something else",
+                Grapple::Flying { .. } => "still flying",
+                Grapple::Idle => "idle",
+            };
+            info!(
+                "tow test: after the hook hit: hook {state}, person moved {:.1} m towards us, speed {:.1}",
+                start.distance(tf.translation) - ptf.translation.distance(tf.translation),
+                ped.velocity().length()
+            );
+            shot(&mut commands, "yank");
+            // Leap up and sideways: they should come along.
+            p.vel = Vec3::new(0.0, 22.0, 18.0);
+            p.grounded = false;
+            *picked = Some((e, ptf.translation));
+            *stage = 2;
+        }
+        2 if t > 3.4 => {
+            let (e, start) = picked.unwrap();
+            if let Ok((_, ptf, ped)) = peds.get(e) {
+                info!(
+                    "tow test: after leaping: person moved {:.1} m (now {:.1} m from us), speed {:.1}",
+                    ptf.translation.distance(start),
+                    ptf.translation.distance(tf.translation),
+                    ped.velocity().length()
+                );
+                look_at(&mut rig, tf.translation, ptf.translation);
+            } else {
+                info!("tow test: after leaping: the person came apart");
+            }
+            shot(&mut commands, "swing");
+            *grapple = Grapple::Idle;
+            *stage = 3;
+        }
+        3 if t > 5.0 => {
+            // A car driving along near the middle of the city.
+            let Some((e, ctf, car)) = cars
+                .iter()
+                .filter(|(_, _, c)| c.velocity().length() > 8.0)
+                .min_by(|a, b| a.1.translation.length().total_cmp(&b.1.translation.length()))
+            else {
+                info!("tow test: no car to hook");
+                *stage = 20;
+                return;
+            };
+            let heading = car.velocity().normalize();
+            let at = ctf.translation;
+            // Stand behind it, on the road.
+            tf.translation = at - heading * 9.0 + Vec3::Y * 1.0;
+            p.vel = Vec3::ZERO;
+            look_at(&mut rig, tf.translation, at);
+            let rear = Vec3::new(0.0, CAR_HALF.y, CAR_HALF.z);
+            *grapple = Grapple::Flying {
+                pos: tf.translation + Vec3::Y * 0.8,
+                target: ctf.translation + ctf.rotation * rear,
+                body: Some(Hooked::new(Body { entity: e, kind: Kind::Car, local: rear })),
+            };
+            *picked = Some((e, tf.translation));
+            info!("tow test: hooking the car at {at} doing {:.1} m/s", car.velocity().length());
+            *stage = 4;
+        }
+        4 if t > 6.5 => {
+            let (e, start) = picked.unwrap();
+            let car = cars.get(e).ok();
+            info!(
+                "tow test: hooked on the car: we've been dragged {:.1} m, car at {:.1} m/s, rope {}",
+                tf.translation.distance(start),
+                car.map_or(0.0, |c| c.2.velocity().length()),
+                match *grapple {
+                    Grapple::Attached { body: Some(_), .. } => "on the car",
+                    _ => "not on the car",
+                }
+            );
+            if let Some((_, ctf, _)) = car {
+                look_at(&mut rig, tf.translation, ctf.translation);
+                // Haul back on it hard.
+                let back = (tf.translation - ctf.translation).normalize_or(Vec3::X);
+                p.vel = back * 40.0 + Vec3::Y * 12.0;
+                p.grounded = false;
+                *picked = Some((e, ctf.translation));
+            }
+            shot(&mut commands, "ride");
+            *stage = 5;
+        }
+        5 if t > 8.0 => {
+            let (e, start) = picked.unwrap();
+            if let Ok((_, ctf, car)) = cars.get(e) {
+                info!(
+                    "tow test: after hauling: car moved {:.1} m, now {:.1} m/s, tilted {:.0} deg",
+                    ctf.translation.distance(start),
+                    car.velocity().length(),
+                    (ctf.rotation * Vec3::Y).angle_between(Vec3::Y).to_degrees()
+                );
+                look_at(&mut rig, tf.translation, ctf.translation);
+            } else {
+                info!("tow test: after hauling: the car was wrecked");
+            }
+            shot(&mut commands, "tow");
+            *stage = 6;
+        }
+        6 if t > 9.0 => {
+            exit.write(AppExit::Success);
+            *stage = 21;
+        }
+        20 => {
+            exit.write(AppExit::Success);
+            *stage = 21;
+        }
+        _ => {}
+    }
+}

@@ -8,6 +8,12 @@
 //! on your screen. Lost limbs and deaths are shared too; wrecked cars and splattered
 //! pedestrians are not.
 //!
+//! Rockets and explosions are shared as events. Each packet repeats the sender's events
+//! from the last couple of seconds, so a lost packet doesn't lose one; receivers apply
+//! each event once, in order. Explosions damage buildings identically in every game, so
+//! the city stays the same for everyone (except for someone who joins after the damage
+//! was done: they see it undamaged).
+//!
 //! Discovery is automatic on a LAN: each game binds the first free UDP port in
 //! PORT..PORT+PORT_SPAN (so several copies can run on one machine) and sends to the
 //! broadcast addresses on all of those ports. Once a peer is heard from, packets also go
@@ -18,7 +24,7 @@
 //!   GRAPPLE_OFFLINE=1              no networking
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
 };
@@ -44,13 +50,20 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
+/// Events are repeated in packets for this long...
+const EVENT_MEMORY: f32 = 2.0;
+/// ...up to this many.
+const MAX_EVENTS: usize = 16;
 
 pub struct NetPlugin;
 
 impl Plugin for NetPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_net)
+        app.init_resource::<Outbox>()
+            .init_resource::<Inbox>()
+            .add_systems(Startup, setup_net)
+            .add_systems(Update, (|mut o: ResMut<Outbox>| o.0.clear()).run_if(not(resource_exists::<Net>)))
             .add_systems(Update, debug_net.before(crate::grapple_input))
             .add_systems(
             Update,
@@ -76,7 +89,27 @@ pub struct Net {
     targets: Vec<SocketAddr>,
     peers: HashMap<u64, Peer>,
     send_timer: f32,
+    /// Our recent events: (number, when sent, event).
+    history: VecDeque<(u32, f32, NetEvent)>,
+    next_event: u32,
 }
+
+/// Something that happened in one game that every game must see.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NetEvent {
+    /// Rocket number `rocket` was fired from `from` along `dir`.
+    Fire { rocket: u32, from: Vec3, dir: Vec3 },
+    /// Rocket number `rocket` exploded at `at`.
+    Explode { rocket: u32, at: Vec3 },
+}
+
+/// Events from this game, waiting to be sent.
+#[derive(Resource, Default)]
+pub struct Outbox(pub Vec<NetEvent>);
+
+/// Events from other games: (who, what), in the order they happened.
+#[derive(Resource, Default)]
+pub struct Inbox(pub Vec<(u64, NetEvent)>);
 
 impl Net {
     /// Other players currently connected.
@@ -88,6 +121,8 @@ impl Net {
 struct Peer {
     addr: SocketAddr,
     seq: u32,
+    /// The newest of their events we've applied.
+    events_seen: u32,
     heard: f32,
     entity: Entity,
 }
@@ -133,11 +168,14 @@ struct State {
     hook: Option<Vec3>,
     /// Injuries::to_bits.
     injury: u8,
+    /// Recent events, numbered.
+    events: Vec<(u32, NetEvent)>,
 }
 
 // ---------- wire format ----------
 // MAGIC, VERSION, id u64, seq u32, pos 3xf32, vel 3xf32, rot 4xf32, hook flag u8, hook 3xf32,
-// injury u8.
+// injury u8, event count u8, then per event: number u32, kind u8 (0 fire, 1 explode),
+// rocket u32, 3xf32 (from / at), 3xf32 (dir; zero for explosions).
 // Little-endian throughout.
 
 fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
@@ -156,6 +194,19 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
     b.extend_from_slice(&hook.y.to_le_bytes());
     b.extend_from_slice(&hook.z.to_le_bytes());
     b.push(s.injury);
+    b.push(s.events.len().min(255) as u8);
+    for &(n, ev) in s.events.iter().take(255) {
+        let (kind, rocket, a, d) = match ev {
+            NetEvent::Fire { rocket, from, dir } => (0u8, rocket, from, dir),
+            NetEvent::Explode { rocket, at } => (1, rocket, at, Vec3::ZERO),
+        };
+        b.extend_from_slice(&n.to_le_bytes());
+        b.push(kind);
+        b.extend_from_slice(&rocket.to_le_bytes());
+        for f in a.to_array().into_iter().chain(d.to_array()) {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+    }
     b
 }
 
@@ -172,6 +223,24 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
     let has_hook = r.take::<1>()?[0] != 0;
     let hook = r.vec3()?;
     let injury = r.take::<1>()?[0];
+    let mut events = Vec::new();
+    for _ in 0..r.take::<1>()?[0] {
+        let n = u32::from_le_bytes(r.take()?);
+        let kind = r.take::<1>()?[0];
+        let rocket = u32::from_le_bytes(r.take()?);
+        let (a, d) = (r.vec3()?, r.vec3()?);
+        if !a.is_finite() || !d.is_finite() {
+            return None;
+        }
+        events.push((
+            n,
+            match kind {
+                0 => NetEvent::Fire { rocket, from: a, dir: d.normalize_or(Vec3::Z) },
+                1 => NetEvent::Explode { rocket, at: a },
+                _ => return None,
+            },
+        ));
+    }
     let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite();
     if !finite || rot.length_squared() < 0.5 {
         return None;
@@ -182,6 +251,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         rot: rot.normalize(),
         hook: has_hook.then_some(hook),
         injury,
+        events,
     };
     Some((id, seq, state))
 }
@@ -248,6 +318,8 @@ fn setup_net(mut commands: Commands) {
         targets,
         peers: HashMap::new(),
         send_timer: 0.0,
+        history: VecDeque::new(),
+        next_event: 1,
     });
 }
 
@@ -286,12 +358,24 @@ fn configured_peers() -> Vec<SocketAddr> {
 fn send(
     time: Res<Time>,
     mut net: ResMut<Net>,
+    mut outbox: ResMut<Outbox>,
     grapple: Res<Grapple>,
     player: Single<(&Transform, &Player, &Injuries)>,
     body: Single<&Transform, (With<PlayerBody>, Without<Player>)>,
 ) {
+    let now = time.elapsed_secs();
+    for ev in outbox.0.drain(..) {
+        let n = net.next_event;
+        net.next_event += 1;
+        net.history.push_back((n, now, ev));
+    }
+    while net.history.front().is_some_and(|&(_, t, _)| now - t > EVENT_MEMORY) || net.history.len() > MAX_EVENTS {
+        net.history.pop_front();
+    }
+    // New events go out straight away; otherwise keep to the usual rate.
+    let fresh = net.history.back().is_some_and(|&(_, t, _)| t == now);
     net.send_timer -= time.delta_secs();
-    if net.send_timer > 0.0 {
+    if net.send_timer > 0.0 && !fresh {
         return;
     }
     net.send_timer = (net.send_timer + 1.0 / SEND_HZ).max(0.0);
@@ -312,6 +396,7 @@ fn send(
             rot: body.rotation,
             hook,
             injury: inj.to_bits(),
+            events: net.history.iter().map(|&(n, _, ev)| (n, ev)).collect(),
         },
     );
     // Sends can fail (no network, broadcast refused, ...); the game carries on regardless.
@@ -324,12 +409,13 @@ fn receive(
     mut commands: Commands,
     time: Res<Time>,
     mut net: ResMut<Net>,
+    mut inbox: ResMut<Inbox>,
     parts: Res<AvatarParts>,
     mut remotes: Query<&mut RemotePlayer>,
 ) {
     let now = time.elapsed_secs();
     let net = &mut *net;
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 2048];
     loop {
         let (len, from) = match net.socket.recv_from(&mut buf) {
             Ok(r) => r,
@@ -359,11 +445,19 @@ fn receive(
                 if let Ok(mut r) = remotes.get_mut(peer.entity) {
                     r.apply(&state, now);
                 }
+                for &(n, ev) in &state.events {
+                    if n > peer.events_seen {
+                        peer.events_seen = n;
+                        inbox.0.push((id, ev));
+                    }
+                }
             }
             None => {
                 info!("multiplayer: player joined from {from}");
                 let entity = spawn_remote(&mut commands, &parts, id, &state, now);
-                net.peers.insert(id, Peer { addr: from, seq, heard: now, entity });
+                let events_seen = state.events.iter().map(|e| e.0).max().unwrap_or(0);
+                inbox.0.extend(state.events.iter().map(|&(_, ev)| (id, ev)));
+                net.peers.insert(id, Peer { addr: from, seq, events_seen, heard: now, entity });
             }
         }
     }
@@ -589,6 +683,10 @@ mod tests {
             rot: Quat::from_rotation_y(1.2),
             hook: Some(Vec3::new(5.0, 60.0, 7.0)),
             injury: 0b1_0101,
+            events: vec![
+                (7, NetEvent::Fire { rocket: 3, from: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X }),
+                (8, NetEvent::Explode { rocket: 3, at: Vec3::new(-4.0, 5.5, 6.0) }),
+            ],
         };
         let bytes = encode(0xDEAD_BEEF, 42, &s);
         let (id, seq, d) = decode(&bytes).expect("decodes");
@@ -598,6 +696,7 @@ mod tests {
         assert!(d.rot.angle_between(s.rot) < 1e-5);
         assert_eq!(d.hook, s.hook);
         assert_eq!(d.injury, s.injury);
+        assert_eq!(d.events, s.events);
 
         let none = encode(1, 1, &State { hook: None, ..s });
         assert_eq!(decode(&none).unwrap().2.hook, None);
@@ -606,10 +705,10 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"hello").is_none());
-        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0 });
+        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new() });
         bytes[4] = VERSION + 1;
         assert!(decode(&bytes).is_none());
-        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0 })[..30];
+        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, injury: 0, events: Vec::new() })[..30];
         assert!(decode(truncated).is_none());
     }
 }

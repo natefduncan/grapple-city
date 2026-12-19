@@ -4,7 +4,7 @@
 //!
 //!   Q / Square    Lily Pad Flip    tucked front flip that ends in a ta-da
 //!   E / Circle    Starfish Roll    splayed-out barrel roll, flutter-kicking
-//!   F / R1        Tadpole Twister  double pirouette, flapping like a bird
+//!   C / L1        Tadpole Twister  double pirouette, flapping like a bird
 //!
 //! Land mid-trick and Pip rushes through the rest of it.
 
@@ -16,7 +16,7 @@ use crate::{injury::Injuries, is_under, pad::Pad, Grapple, Player, PlayerBody, P
 pub const TRICKS: [(&str, &str, KeyCode); 3] = [
     ("LilyPadFlip", "LILY PAD FLIP!", KeyCode::KeyQ),
     ("StarfishRoll", "STARFISH ROLL!", KeyCode::KeyE),
-    ("TadpoleTwister", "TADPOLE TWISTER!", KeyCode::KeyF),
+    ("TadpoleTwister", "TADPOLE TWISTER!", KeyCode::KeyC),
 ];
 /// How much faster the rest of a trick plays if you land in the middle of it.
 const LANDING_RUSH: f32 = 3.0;

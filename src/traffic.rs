@@ -8,15 +8,21 @@
 //! Cars can be wrecked: ramming one hard knocks parts off (wheels, the cabin), and
 //! enough damage breaks the whole car apart. A replacement drives in somewhere else
 //! after a while.
+//!
+//! A car caught by the grappling hook breaks out of traffic for good and becomes a loose
+//! body (see `Loose`): it rolls on its wheels, tumbles, and bounces off buildings. A
+//! replacement joins the traffic elsewhere, and the loose car is cleared away once it
+//! has sat still out of sight for a while.
 
 use bevy::prelude::*;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
+    city::City,
     debris::{self, DebrisAssets, Mayhem, MeshParts},
     pedestrians::{PedState, Pedestrian},
-    streets::{intersection, node_in_grid},
-    Player, BLOCKS,
+    streets::{ground_height, intersection, node_in_grid, push_sphere_out_of_aabb},
+    Player, BLOCKS, GRAVITY,
 };
 
 const CAR_COUNT: usize = 120;
@@ -36,6 +42,12 @@ const DAMAGE_PER_MS: f32 = 5.0;
 /// A hit doing at least this much damage knocks a part off.
 const PART_DAMAGE: f32 = 8.0;
 const RESPAWN_DELAY: f32 = 6.0;
+/// Loose cars: slowing along their wheels, and sideways (skidding).
+const ROLL_DRAG: f32 = 0.35;
+const SKID_DRAG: f32 = 5.0;
+/// A loose car that's sat still this long, out of sight, is cleared away.
+const CLEAR_AFTER: f32 = 40.0;
+const CLEAR_DISTANCE: f32 = 70.0;
 
 pub struct TrafficPlugin;
 
@@ -66,6 +78,19 @@ pub struct Car {
     stuck: f32,
     ghost: f32,
     health: f32,
+    /// Set once the car has been yanked out of traffic.
+    loose: Option<Loose>,
+}
+
+/// A car that's out of traffic, moving under physics rather than along its path.
+struct Loose {
+    vel: Vec3,
+    /// Angular velocity (axis times rad/s).
+    spin: Vec3,
+    /// How long it's been sitting still.
+    rest: f32,
+    /// Whether a replacement has been sent into traffic yet.
+    replaced: bool,
 }
 
 /// A piece that can be knocked off a car (wheels and cabin; the body goes last).
@@ -78,7 +103,7 @@ pub struct CarHits(pub Vec<(Entity, f32, Vec3)>);
 
 /// Countdowns to replacing wrecked cars.
 #[derive(Resource, Default)]
-struct CarRespawns(Vec<f32>);
+pub(crate) struct CarRespawns(Vec<f32>);
 
 #[derive(Resource)]
 struct CarAssets {
@@ -212,6 +237,23 @@ impl Car {
         (self.path[self.seg + 1] - self.path[self.seg]).normalize_or(Vec3::X)
     }
 
+    pub(crate) fn velocity(&self) -> Vec3 {
+        match &self.loose {
+            Some(l) => l.vel,
+            None => self.heading() * self.speed,
+        }
+    }
+
+    /// Pulled by a grappling hook (see tow.rs): changes the car's velocity by `dv`,
+    /// applied at `lever` from its middle (so it also turns), and takes it out of traffic.
+    pub(crate) fn tow(&mut self, dv: Vec3, lever: Vec3) {
+        let vel = self.velocity();
+        let l = self.loose.get_or_insert(Loose { vel, spin: Vec3::ZERO, rest: 0.0, replaced: false });
+        l.vel += dv;
+        l.spin += lever.cross(dv) * 0.15;
+        l.rest = 0.0;
+    }
+
     fn in_turn(&self) -> bool {
         self.turn.1 > 0 && self.seg < self.turn.1 + 1
     }
@@ -302,6 +344,7 @@ fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, no
         stuck: 0.0,
         ghost: 0.0,
         health: CAR_HEALTH,
+        loose: None,
     };
     car.s = rng.random_range(0.0..car.seg_len());
     car.speed = car.cruise;
@@ -378,7 +421,7 @@ fn damage_cars(
         }
         let damage = (impact - DENT_SPEED) * DAMAGE_PER_MS;
         car.health -= damage;
-        let car_vel = car.heading() * car.speed;
+        let car_vel = car.velocity();
         car.speed *= 0.3; // jolted
 
         if car.health <= 0.0 {
@@ -391,7 +434,10 @@ fn damage_cars(
             debris::shatter(&mut commands, &parts, &children, e, fling, 9.0, 0.4, &mut rng);
             commands.entity(e).despawn();
             mayhem.wrecked += 1;
-            respawns.0.push(RESPAWN_DELAY);
+            // A loose car was already replaced when it left traffic.
+            if !car.loose.as_ref().is_some_and(|l| l.replaced) {
+                respawns.0.push(RESPAWN_DELAY);
+            }
         } else if damage >= PART_DAMAGE {
             let loose: Vec<Entity> = detachable.iter().filter(|(_, p)| p.parent() == e).map(|(c, _)| c).collect();
             if !loose.is_empty() {
@@ -431,12 +477,16 @@ fn respawn_cars(
     });
 }
 
-fn drive_cars(
+pub(crate) fn drive_cars(
+    mut commands: Commands,
     time: Res<Time>,
+    city: Res<City>,
     mut cars: Query<(Entity, &mut Car, &mut Transform)>,
     peds: Query<(&Transform, &Pedestrian), Without<Car>>,
     player: Single<&Transform, (With<Player>, Without<Car>, Without<Pedestrian>)>,
     mut colliders: ResMut<CarColliders>,
+    mut hits: ResMut<CarHits>,
+    mut respawns: ResMut<CarRespawns>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let mut rng = rand::rng();
@@ -444,7 +494,7 @@ fn drive_cars(
     // Snapshot of everything a car might need to brake for: (position, half length, is_car).
     let mut obstacles: Vec<(Vec3, f32, bool)> = cars
         .iter()
-        .map(|(_, c, _)| (c.position(), CAR_HALF.z, true))
+        .map(|(_, c, tf)| (if c.loose.is_some() { tf.translation } else { c.position() }, CAR_HALF.z, true))
         .collect();
     for (tf, ped) in &peds {
         if !matches!(ped.state, PedState::Knocked { .. }) || tf.translation.y < 2.0 {
@@ -457,6 +507,25 @@ fn drive_cars(
 
     colliders.0.clear();
     for (entity, mut car, mut tf) in &mut cars {
+        if let Some(l) = &mut car.loose {
+            if !l.replaced {
+                l.replaced = true;
+                respawns.0.push(RESPAWN_DELAY);
+            }
+            roll(l, &mut tf, dt, &city, |impact, vel| hits.0.push((entity, impact, vel)));
+            if l.rest > CLEAR_AFTER && tf.translation.distance(player.translation) > CLEAR_DISTANCE {
+                commands.entity(entity).despawn();
+                continue;
+            }
+            colliders.0.push(CarBox {
+                center: tf.translation + tf.rotation * Vec3::Y * CAR_HALF.y,
+                rot: tf.rotation,
+                half: CAR_HALF,
+                vel: l.vel,
+                entity,
+            });
+            continue;
+        }
         let pos = car.position();
         let fwd = car.heading();
 
@@ -538,4 +607,69 @@ fn drive_cars(
             entity,
         });
     }
+}
+
+/// One step of physics for a loose car: falling, bouncing off buildings and the street,
+/// and rolling on its wheels. `hit` is told about hard knocks (impact speed, velocity).
+fn roll(l: &mut Loose, tf: &mut Transform, dt: f32, city: &City, mut hit: impl FnMut(f32, Vec3)) {
+    l.vel.y -= GRAVITY * dt;
+    let mut pos = tf.translation + l.vel * dt;
+
+    // Against buildings, as three balls along the length of the car.
+    let fwd = tf.rotation * Vec3::NEG_Z;
+    let up = tf.rotation * Vec3::Y;
+    for k in [-1.2, 0.0, 1.2] {
+        let c = pos + up * CAR_HALF.y + fwd * k;
+        for &(min, max) in city.boxes_near(c) {
+            let c = pos + up * CAR_HALF.y + fwd * k;
+            if let Some((fixed, n)) = push_sphere_out_of_aabb(c, 1.0, min, max) {
+                pos += fixed - c;
+                let into = l.vel.dot(n);
+                if into < 0.0 {
+                    if -into > DENT_SPEED {
+                        hit(-into, l.vel);
+                    }
+                    l.vel -= n * into * 1.3;
+                    l.spin += n.cross(fwd) * into * 0.1;
+                }
+            }
+        }
+    }
+
+    // The street.
+    let floor = ground_height(pos);
+    let grounded = pos.y <= floor;
+    if grounded {
+        pos.y = floor;
+        if -l.vel.y > DENT_SPEED {
+            hit(-l.vel.y, l.vel);
+        }
+        l.vel.y = if l.vel.y < -6.0 { -l.vel.y * 0.25 } else { 0.0 };
+
+        // Wheels roll freely along the car and grip sideways.
+        let flat_fwd = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
+        let along = l.vel.dot(flat_fwd);
+        let side = Vec3::new(l.vel.x, 0.0, l.vel.z) - flat_fwd * along;
+        let along = along * (1.0 - ROLL_DRAG * dt).max(0.0);
+        let side = side * (1.0 - SKID_DRAG * dt).max(0.0);
+        l.vel = flat_fwd * along + side + Vec3::Y * l.vel.y;
+        l.spin *= (1.0 - 8.0 * dt).max(0.0);
+
+        // Settle back onto the wheels, nose turning to follow where it's dragged.
+        let flat_vel = Vec3::new(l.vel.x, 0.0, l.vel.z);
+        let face = if flat_vel.length() > 2.0 {
+            let v = flat_vel.normalize();
+            if v.dot(flat_fwd) >= 0.0 { v } else { -v }
+        } else {
+            flat_fwd
+        };
+        let upright = Transform::default().looking_to(face, Vec3::Y).rotation;
+        tf.rotation = tf.rotation.slerp(upright, (4.0 * dt).min(1.0));
+    } else {
+        tf.rotation = (Quat::from_scaled_axis(l.spin * dt) * tf.rotation).normalize();
+    }
+
+    let still = grounded && l.vel.length() < 0.5;
+    l.rest = if still { l.rest + dt } else { 0.0 };
+    tf.translation = pos;
 }
