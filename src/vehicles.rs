@@ -110,6 +110,8 @@ pub struct Driven {
     yaw: f32,
     /// Planes: airspeed.
     speed: f32,
+    /// Planes: the way it's flying (the model leans and lags behind this).
+    dir: Vec3,
     grounded: bool,
     /// How long nobody has been in it.
     idle: f32,
@@ -231,7 +233,7 @@ fn enter_exit(
             let yaw = yaw_of(tf.rotation);
             let rot = Quat::from_rotation_y(yaw);
             commands.entity(e).remove::<Car>().insert((
-                Driven { kind: RIDE_CAR, model, paint, vel: Vec3::ZERO, health: CAR_HEALTH, half, yaw, speed: 0.0, grounded: true, idle: 0.0 },
+                Driven { kind: RIDE_CAR, model, paint, vel: Vec3::ZERO, health: CAR_HEALTH, half, yaw, speed: 0.0, dir: Vec3::NEG_Z, grounded: true, idle: 0.0 },
                 Transform::from_translation(tf.translation.with_y(ground_height(tf.translation))).with_rotation(rot),
             ));
             info!("stole car {id}");
@@ -253,6 +255,7 @@ fn enter_exit(
                 half: Vec3::ZERO,
                 yaw: 0.0,
                 speed: 0.0,
+                dir: tf.rotation * Vec3::NEG_Z,
                 grounded: true,
                 idle: 0.0,
             });
@@ -470,7 +473,7 @@ fn drive_car(
 
 /// Arcade flight: heads where the camera looks. Returns whether it crashed.
 fn fly_plane(d: &mut Driven, tf: &mut Transform, control: Option<(f32, Vec3)>, dt: f32, city: &City) -> bool {
-    let mut dir = (tf.rotation * Vec3::NEG_Z).normalize();
+    let mut dir = d.dir.normalize_or(tf.rotation * Vec3::NEG_Z);
     let throttle = control.map_or(0.0, |c| c.0);
     // Throttle: W for more, S for less; with nobody at the controls it winds down.
     let top = if control.is_some() { PLANE_TOP_SPEED } else { 0.0 };
@@ -492,7 +495,10 @@ fn fly_plane(d: &mut Driven, tf: &mut Transform, control: Option<(f32, Vec3)>, d
             if d.grounded && d.speed < TAKE_OFF {
                 want.y = 0.0; // taxiing: it can't lift yet
             }
-            dir = turn(dir, want.normalize_or(dir), if d.grounded { 0.8 } else { 1.1 });
+            // Snappy: the further off the nose is, the faster it swings round.
+            let want = want.normalize_or(dir);
+            let rate = if d.grounded { 1.6 } else { (1.6 + 2.2 * dir.angle_between(want)).min(3.4) };
+            dir = turn(dir, want, rate);
         }
         // Nobody flying: the nose slowly drops.
         None if !d.grounded => dir = turn(dir, (dir - Vec3::Y * 0.5).normalize(), 0.15),
@@ -502,6 +508,7 @@ fn fly_plane(d: &mut Driven, tf: &mut Transform, control: Option<(f32, Vec3)>, d
         dir.y = dir.y.max(0.0);
         dir = dir.normalize_or(prev);
     }
+    d.dir = dir;
     d.vel = dir * d.speed;
     if !d.grounded && d.speed < STALL {
         // Too slow to fly: sinking.
@@ -524,9 +531,9 @@ fn fly_plane(d: &mut Driven, tf: &mut Transform, control: Option<(f32, Vec3)>, d
     let face = if d.grounded { face.with_y(0.0).normalize_or(Vec3::NEG_Z) } else { face };
     let yaw_rate = prev.with_y(0.0).normalize_or_zero().cross(flat.normalize_or_zero()).y / dt.max(1e-3);
     // (Level on the ground: a banked wing would dig in.)
-    let bank = if d.grounded { Quat::IDENTITY } else { Quat::from_rotation_z((yaw_rate * 0.6).clamp(-0.9, 0.9)) };
+    let bank = if d.grounded { Quat::IDENTITY } else { Quat::from_rotation_z((yaw_rate * 0.4).clamp(-1.0, 1.0)) };
     let target = Transform::default().looking_to(face, Vec3::Y).rotation * bank;
-    tf.rotation = tf.rotation.slerp(target, (4.0 * dt).min(1.0));
+    tf.rotation = tf.rotation.slerp(target, (9.0 * dt).min(1.0));
     // Hitting a building at any speed is the end of it.
     d.speed > 3.0 && planes::crashed(city, tf)
 }
