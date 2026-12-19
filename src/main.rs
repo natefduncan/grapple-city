@@ -57,6 +57,8 @@ mod wallrun;
 mod web2;
 mod juice;
 mod minimap;
+mod foliage;
+mod particles;
 mod tow;
 mod weapons;
 mod wire;
@@ -159,6 +161,8 @@ fn main() {
             web2::Web2Plugin,
             juice::JuicePlugin,
             minimap::MinimapPlugin,
+            foliage::FoliagePlugin,
+            particles::ParticlesPlugin,
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,

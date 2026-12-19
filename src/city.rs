@@ -778,6 +778,11 @@ pub struct CityMaterials {
 }
 
 impl CityMaterials {
+    /// The untextured material (vertex colours only), for anything drawn like the city.
+    pub fn plain(&self) -> Handle<StandardMaterial> {
+        self.plain.clone()
+    }
+
     /// Every material the city is drawn with.
     pub fn all(&self) -> impl Iterator<Item = &Handle<StandardMaterial>> {
         [&self.plain, &self.shop].into_iter().chain(&self.styles)
