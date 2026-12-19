@@ -14,7 +14,7 @@ use rand::Rng;
 
 use crate::{
     debris::{self, DebrisAssets, Mayhem, MeshParts},
-    is_under, limb_debris, AvatarParts, CamRig, Grapple, Player, PlayerBody, PLAYER_RADIUS, SPAWN,
+    is_under, limb_debris, AvatarParts, CamRig, Grapple, Player, PlayerBody, PLAYER_RADIUS,
 };
 
 /// Side-on impact speeds (m/s) that cost a limb, or kill.
@@ -274,7 +274,7 @@ fn respawn(
     if !(keys.just_pressed(KeyCode::KeyR) || pad.respawn || due) {
         return;
     }
-    tf.translation = SPAWN + Vec3::Y * PLAYER_RADIUS;
+    tf.translation = crate::random_spawn() + Vec3::Y * PLAYER_RADIUS;
     p.vel = Vec3::ZERO;
     *grapple = Grapple::Idle;
     grapple2.0 = Grapple::Idle;

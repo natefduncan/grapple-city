@@ -129,6 +129,14 @@ impl City {
         cell.iter()
     }
 
+    /// The blocks with no buildings on them: parks (and the open block you start in).
+    pub fn parks(&self) -> Vec<IVec2> {
+        (0..BLOCKS * BLOCKS)
+            .filter(|&i| self.lots[i as usize].parts.is_empty())
+            .map(|i| IVec2::new(i / BLOCKS, i % BLOCKS))
+            .collect()
+    }
+
     /// Whether there's anything solid within `eps` of `p`.
     pub fn solid_near(&self, p: Vec3, eps: f32) -> bool {
         self.boxes_near(p).any(|&(min, max)| p.clamp(min, max).distance_squared(p) <= eps * eps)

@@ -56,6 +56,7 @@ mod voxels;
 mod wallrun;
 mod web2;
 mod juice;
+mod minimap;
 mod tow;
 mod weapons;
 mod wire;
@@ -99,6 +100,14 @@ const BLOCKS: i32 = 14; // blocks per side
 const BLOCK_SIZE: f32 = 46.0; // lot + street
 const STREET: f32 = 16.0;
 const SPAWN: Vec3 = Vec3::new(8.0, 1.0, 8.0);
+/// Respawns put you on the sidewalk by one of these intersections, chosen at random.
+const SPAWN_NODES: [(i32, i32); 10] = [(3, 3), (3, 7), (3, 11), (7, 3), (7, 11), (11, 3), (11, 7), (11, 11), (5, 9), (9, 5)];
+
+/// A random respawn point (where your feet go).
+fn random_spawn() -> Vec3 {
+    let (x, z) = SPAWN_NODES[rand::random_range(0..SPAWN_NODES.len())];
+    streets::sidewalk_corner(IVec2::new(x, z), 0, 0.0)
+}
 
 fn main() {
     App::new()
@@ -149,6 +158,7 @@ fn main() {
             shadows::ShadowsPlugin,
             web2::Web2Plugin,
             juice::JuicePlugin,
+            minimap::MinimapPlugin,
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,
