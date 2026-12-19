@@ -620,7 +620,7 @@ fn hurt_police(
             debris::shatter(&mut commands, &parts, &children, e, v, 6.0, 0.25, &mut rng);
             debris::burst(&mut commands, &debris_assets, None, centre, v * 0.5, 12, 5.0, &mut rng);
             crate::sound::play(&mut commands, crate::sound::Sfx::Splat, Some(centre), 0.7);
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
         }
     }
 }
@@ -650,7 +650,7 @@ fn damage_heli(
             blasts.0.push(at);
             outbox.0.push(crate::net::NetEvent::Explode { rocket: crate::planes::CRASH_BLAST, at });
             debris::shatter(&mut commands, &parts, &children, e, g.vel, 12.0, 0.6, &mut rand::rng());
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
             done.push(e);
         }
     }
@@ -695,7 +695,7 @@ fn watch_deaths(
             info!("police: you died{}; stars cleared", if by_police { " at their hands" } else { "" });
             infamy.clear();
             for e in &police {
-                commands.entity(e).despawn();
+                commands.entity(e).try_despawn();
             }
         }
     }

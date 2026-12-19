@@ -49,19 +49,19 @@ fn tag(
         };
         let mut ec = commands.entity(e);
         if ped {
-            ec.insert(range(PEOPLE));
+            ec.try_insert(range(PEOPLE));
         } else if car {
-            ec.insert(range(CARS));
+            ec.try_insert(range(CARS));
         } else if bird {
-            ec.insert((range(BIRDS), NotShadowCaster));
+            ec.try_insert((range(BIRDS), NotShadowCaster));
         } else if debris {
-            ec.insert((range(DEBRIS), NotShadowCaster));
+            ec.try_insert((range(DEBRIS), NotShadowCaster));
         } else if rubble {
             if tf.scale.x < SMALL {
-                ec.insert((range(SMALL_RUBBLE), NotShadowCaster));
+                ec.try_insert((range(SMALL_RUBBLE), NotShadowCaster));
             }
         } else {
-            ec.insert(range(COPS));
+            ec.try_insert(range(COPS));
         }
     }
 }
