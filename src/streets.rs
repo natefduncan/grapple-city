@@ -44,9 +44,14 @@ pub fn block_at(p: Vec3) -> IVec2 {
         (p.z / BLOCK_SIZE + half).floor() as i32,
     )
 }
-
 /// Height of the walkable surface: sidewalks are raised, streets are at 0.
+/// Height of the ground at `p`, counting any craters dug into it (see ground.rs).
 pub fn ground_height(p: Vec3) -> f32 {
+    surface_height(p) - crate::ground::depth_at(p)
+}
+
+/// Height of the street level at `p` as built: 0 on the street, a little up on sidewalks.
+pub fn surface_height(p: Vec3) -> f32 {
     let b = block_at(p);
     if !block_in_grid(b) {
         return 0.0;

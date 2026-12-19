@@ -410,6 +410,7 @@ pub(crate) fn explode(
 
         // Buildings.
         let damage = city.blast(at, CARVE_RADIUS);
+        crate::ground::dig(at, CARVE_RADIUS);
         if let Some(c) = damage.material {
             let m = material(c, &mut materials);
             debris::burst(&mut commands, &debris_assets, Some(m), at, Vec3::ZERO, 24, 14.0, &mut rng);
@@ -626,6 +627,7 @@ fn replay_damage(
             continue;
         }
         city.blast(at, radius);
+        crate::ground::dig(at, radius);
         applied = true;
         done += 1;
     }

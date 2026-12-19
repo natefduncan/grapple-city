@@ -520,7 +520,7 @@ impl Lot {
 /// colours (per-face brightness plus darker bases), so it can be drawn unlit: cheap,
 /// which matters a lot on software renderers.
 #[derive(Default)]
-pub struct CityMesh {
+pub(crate) struct CityMesh {
     pos: Vec<[f32; 3]>,
     nor: Vec<[f32; 3]>,
     col: Vec<[f32; 4]>,
@@ -537,7 +537,7 @@ struct CityLayers {
 }
 
 /// Fake sun: top is brightest, each side a different shade.
-fn face_shade(n: Vec3) -> f32 {
+pub(crate) fn face_shade(n: Vec3) -> f32 {
     if n.y > 0.5 {
         1.0
     } else if n.y < -0.5 {
@@ -554,14 +554,14 @@ fn face_shade(n: Vec3) -> f32 {
 }
 
 /// Darken towards street level, like ambient occlusion.
-fn ground_ao(y: f32) -> f32 {
+pub(crate) fn ground_ao(y: f32) -> f32 {
     0.55 + 0.45 * (y / AO_TOP).clamp(0.0, 1.0)
 }
 
 /// The four sides of a box as (outward normal, direction along the face, the face's
 /// bottom corner where that direction starts, width). The direction runs left to right
 /// as seen from outside.
-fn box_sides(min: Vec3, max: Vec3) -> [(Vec3, Vec3, Vec3, f32); 4] {
+pub(crate) fn box_sides(min: Vec3, max: Vec3) -> [(Vec3, Vec3, Vec3, f32); 4] {
     let (dx, dz) = (max.x - min.x, max.z - min.z);
     [
         (Vec3::X, Vec3::NEG_Z, Vec3::new(max.x, 0.0, max.z), dz),
@@ -572,11 +572,11 @@ fn box_sides(min: Vec3, max: Vec3) -> [(Vec3, Vec3, Vec3, f32); 4] {
 }
 
 impl CityMesh {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.idx.is_empty()
     }
 
-    fn quad(&mut self, corners: [Vec3; 4], normal: Vec3, colors: [Vec3; 4]) {
+    pub(crate) fn quad(&mut self, corners: [Vec3; 4], normal: Vec3, colors: [Vec3; 4]) {
         self.quad_uv(corners, normal, colors, [[0.0; 2]; 4]);
     }
 
@@ -592,7 +592,7 @@ impl CityMesh {
     }
 
     /// A flat, upward-facing rectangle at height `y`, in exactly `color`.
-    fn flat(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, color: Vec3) {
+    pub(crate) fn flat(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, color: Vec3) {
         self.quad(
             [Vec3::new(x0, y, z1), Vec3::new(x1, y, z1), Vec3::new(x1, y, z0), Vec3::new(x0, y, z0)],
             Vec3::Y,
@@ -609,7 +609,7 @@ impl CityMesh {
     /// along `t`, between heights `y0` and `y1`, facing `n`, with texture coordinates
     /// `uv(point)`. Split at AO_TOP so the baked darkening follows `ground_ao` exactly.
     #[allow(clippy::too_many_arguments)]
-    fn wall(&mut self, a: Vec3, t: Vec3, n: Vec3, w: f32, y0: f32, y1: f32, color: Vec3, uv: impl Fn(Vec3) -> [f32; 2]) {
+    pub(crate) fn wall(&mut self, a: Vec3, t: Vec3, n: Vec3, w: f32, y0: f32, y1: f32, color: Vec3, uv: impl Fn(Vec3) -> [f32; 2]) {
         if y1 <= y0 + 1e-4 {
             return;
         }
@@ -668,7 +668,7 @@ impl CityMesh {
         }
     }
 
-    fn into_mesh(self) -> Mesh {
+    pub(crate) fn into_mesh(self) -> Mesh {
         Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
@@ -724,7 +724,7 @@ fn add_water_tower(m: &mut CityMesh, at: Vec3) {
 }
 
 /// Centre lines along every street and zebra crossings at each intersection.
-fn add_street_markings(m: &mut CityMesh) {
+fn add_street_markings(m: &mut crate::ground::GroundSpec) {
     let y = 0.02;
     let yellow = Vec3::new(0.80, 0.62, 0.12);
     let white = Vec3::splat(0.85);
@@ -847,7 +847,8 @@ pub fn setup_city(
         shop: materials.add(unlit(Some(images.add(facade::shop_image())))),
         styles: Style::ALL.map(|s| materials.add(unlit(Some(images.add(facade::facade_image(s)))))),
     };
-    commands.spawn((Mesh3d(meshes.add(ground.into_mesh())), MeshMaterial3d(mats.plain.clone()), Transform::default()));
+    // The street level is drawn by ground.rs, in regions that can be dug into.
+    commands.insert_resource(ground);
     for (i, l) in lots.iter().enumerate() {
         spawn_lot(&mut commands, &mut meshes, &mats, i, l.layers());
     }
@@ -867,12 +868,12 @@ pub fn setup_city(
 }
 
 /// Lays out the city: the street-level mesh, and every block's buildings.
-fn generate() -> (CityMesh, Vec<Lot>) {
+fn generate() -> (crate::ground::GroundSpec, Vec<Lot>) {
     // `rng` decides the layout, which every peer must agree on: don't change what it's
     // asked for. Decoration draws from `decor`, which is seeded too, so it also matches.
     let mut rng = StdRng::seed_from_u64(1977);
     let mut decor = StdRng::seed_from_u64(2024);
-    let mut ground = CityMesh::default();
+    let mut ground = crate::ground::GroundSpec::default();
     let mut lots = Vec::new();
 
     let palette = [
