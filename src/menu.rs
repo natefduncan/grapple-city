@@ -23,16 +23,18 @@ enum Item {
     PadLook,
     InvertY,
     Fov,
+    Shadows,
     Fullscreen,
     Quit,
 }
 
-const ITEMS: [Item; 7] = [
+const ITEMS: [Item; 8] = [
     Item::Resume,
     Item::MouseSens,
     Item::PadLook,
     Item::InvertY,
     Item::Fov,
+    Item::Shadows,
     Item::Fullscreen,
     Item::Quit,
 ];
@@ -45,6 +47,7 @@ impl Item {
             Item::PadLook => "Controller look speed",
             Item::InvertY => "Invert look up/down",
             Item::Fov => "Field of view",
+            Item::Shadows => "Shadows",
             Item::Fullscreen => "Fullscreen",
             Item::Quit => "Quit game",
         }
@@ -58,6 +61,7 @@ impl Item {
             Item::PadLook => format!("{:.1}x", s.pad_look),
             Item::InvertY => on_off(s.invert_y),
             Item::Fov => format!("{:.0} deg", s.fov),
+            Item::Shadows => s.shadows.name().to_string(),
             Item::Fullscreen => on_off(fullscreen),
             Item::Resume | Item::Quit => return None,
         })
@@ -347,6 +351,10 @@ fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window) -> Opti
         Item::PadLook => s.pad_look = stepped(s.pad_look, 0.1, 0.1, 3.0),
         Item::InvertY => s.invert_y = !s.invert_y,
         Item::Fov => s.fov = stepped(s.fov, 5.0, 50.0, 110.0),
+        Item::Shadows => {
+            s.shadows = s.shadows.step(if change == 0 { 1 } else { change.signum() }, wrap);
+            s.shadows_saved = true;
+        }
         Item::Fullscreen => {
             window.mode = match window.mode {
                 WindowMode::Windowed => WindowMode::BorderlessFullscreen(MonitorSelection::Current),

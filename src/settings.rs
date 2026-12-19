@@ -3,6 +3,8 @@
 
 use bevy::prelude::*;
 
+use crate::shadows::ShadowQuality;
+
 const FILE: &str = "settings.txt";
 
 #[derive(Resource, Clone, PartialEq, Debug)]
@@ -15,6 +17,11 @@ pub struct Settings {
     pub invert_y: bool,
     /// Field of view at rest, in degrees (it widens with speed).
     pub fov: f32,
+    /// Realtime sun shadows.
+    pub shadows: ShadowQuality,
+    /// Whether the settings file chose the shadow quality (if not, software renderers
+    /// start with shadows off). Not saved itself.
+    pub shadows_saved: bool,
 }
 
 impl Default for Settings {
@@ -24,6 +31,8 @@ impl Default for Settings {
             pad_look: 1.0,
             invert_y: false,
             fov: 70.0,
+            shadows: ShadowQuality::default(),
+            shadows_saved: false,
         }
     }
 }
@@ -50,6 +59,12 @@ impl Settings {
                 "pad_look" => self.pad_look = num.map_or(self.pad_look, |v| v.clamp(0.1, 5.0)),
                 "invert_y" => self.invert_y = value == "true",
                 "fov" => self.fov = num.map_or(self.fov, |v| v.clamp(40.0, 120.0)),
+                "shadows" => {
+                    if let Some(q) = ShadowQuality::from_name(value) {
+                        self.shadows = q;
+                        self.shadows_saved = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -57,8 +72,12 @@ impl Settings {
 
     fn to_text(&self) -> String {
         format!(
-            "mouse_sens = {}\npad_look = {}\ninvert_y = {}\nfov = {}\n",
-            self.mouse_sens, self.pad_look, self.invert_y, self.fov
+            "mouse_sens = {}\npad_look = {}\ninvert_y = {}\nfov = {}\nshadows = {}\n",
+            self.mouse_sens,
+            self.pad_look,
+            self.invert_y,
+            self.fov,
+            self.shadows.name()
         )
     }
 }
@@ -91,6 +110,8 @@ mod tests {
             pad_look: 0.7,
             invert_y: true,
             fov: 85.0,
+            shadows: ShadowQuality::High,
+            shadows_saved: true,
         };
         let mut back = Settings::default();
         back.parse(&format!("# a comment\nnonsense\nfov = banana\n{}", s.to_text()));

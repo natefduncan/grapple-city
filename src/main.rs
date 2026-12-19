@@ -41,6 +41,7 @@ mod net;
 mod pad;
 mod pedestrians;
 mod settings;
+mod shadows;
 mod sky;
 mod streets;
 mod traffic;
@@ -132,6 +133,7 @@ fn main() {
             tricks::TricksPlugin,
             settings::SettingsPlugin,
             menu::MenuPlugin,
+            shadows::ShadowsPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()

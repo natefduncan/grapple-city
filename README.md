@@ -99,7 +99,8 @@ capture is needed.
 
 Esc (or Options on a controller) opens the menu. The game is multiplayer, so it doesn't
 stop time: the world keeps going while you're in it, and Pip just stands there. It has
-mouse sensitivity, controller look speed, invert look, field of view and fullscreen, plus
+mouse sensitivity, controller look speed, invert look, field of view, shadow quality and
+fullscreen, plus
 Resume and Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
 Cross to pick, Esc or Circle to go back; or point and click. Settings are saved to
 `settings.txt` in the folder you run the game from.
@@ -129,6 +130,15 @@ downloadable skies come in). The game turns it into a cubemap when it starts and
 the fog to the colour just above the horizon. Swap in any other 2:1 PNG to change it;
 if the file is missing the game falls back to a flat sky. `cargo run` finds `assets/` in
 the project folder; to run the `.exe` on its own, keep an `assets/` folder next to it.
+
+## Shadows
+
+The sun casts realtime shadows (Bevy's cascaded shadow maps), set in the pause menu:
+**Off**, **Low** (1024 px, one cascade, 60 m), **Medium** (2048 px, two cascades, 140 m;
+the default) or **High** (4096 px, four cascades, 260 m). On a software renderer they
+start off. The city is normally drawn unlit with its lighting baked in, which can't
+receive shadows, so with shadows on its materials switch to lit and the sun and ambient
+light are rebalanced to look the same (see `src/shadows.rs`).
 
 ## Player model
 
