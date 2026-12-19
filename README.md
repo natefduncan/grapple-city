@@ -159,6 +159,17 @@ The source is `art/animals.blend`. Its text blocks rebuild everything: run
 then export each `<Animal>_Rig` with its collection to `assets/animals/<animal>.glb`
 (animation mode "NLA Tracks").
 
+## Cars
+
+Traffic is a mix of six low-poly models: sedan, taxi (always yellow, with a roof sign),
+hatchback, pickup, minibus van and a wedge-shaped sports car with a spoiler. Each part is
+its own glTF node named `<Car>_<Part>`, and the game colours it by name: the **Body** gets
+a random paint, and Glass, Trim, Light (headlights), Tail (tail lights), Wheel and Sign
+get shared materials. Each model has its own collision box (`MODELS` in `traffic.rs`).
+
+The source is `art/cars.blend`. Its `cars.py` text block rebuilds every car; then export
+each collection to `assets/cars/<car>.glb`.
+
 ## Destruction
 
 - **You:** crash into a building, car or person too fast and a limb comes off; much too
@@ -168,7 +179,7 @@ then export each `<Animal>_Rig` with its collection to `assets/animals/<animal>.
   with none you crawl; with no arms you can't use the grappling hook.
 - **Pedestrians** break apart from one very hard hit, or after being knocked down
   (or slammed into walls or the street) three times. Someone new appears elsewhere.
-- **Cars** lose wheels and their cabin when rammed, and break up completely with enough
+- **Cars** lose wheels, windows and roof signs when rammed, and break up completely with enough
   damage. A replacement drives in elsewhere a few seconds later.
 - **Bazooka:** rockets fly where the crosshair points and explode on whatever they hit.
   The blast knocks down or splatters people, wrecks cars, and throws you (and injures

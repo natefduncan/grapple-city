@@ -13,8 +13,16 @@
 //! body (see `Loose`): it rolls on its wheels, tumbles, and bounces off buildings. A
 //! replacement joins the traffic elsewhere, and the loose car is cleared away once it
 //! has sat still out of sight for a while.
+//!
+//! The cars are five models made in art/cars.blend (sedan, hatchback, pickup, van, sports
+//! car) plus a taxi, in assets/cars/. Each part is its own glTF node, named <Car>_<Part>:
+//! the Body gets the car's paint, Glass and Wheels can be knocked off, and the rest (trim,
+//! lights) stays on until the car breaks up.
 
-use bevy::prelude::*;
+use bevy::{
+    gltf::{Gltf, GltfMesh, GltfNode},
+    prelude::*,
+};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
@@ -34,6 +42,7 @@ const ACCEL: f32 = 6.0;
 const BRAKE: f32 = 20.0;
 const LOOK_AHEAD: f32 = 18.0;
 const SAFE_GAP: f32 = 3.0;
+/// A typical car's half size (the towing code aims at this box); each car has its own.
 pub const CAR_HALF: Vec3 = Vec3::new(1.0, 0.8, 2.2);
 const CAR_HEALTH: f32 = 100.0;
 /// Hitting a car slower than this does no damage.
@@ -56,8 +65,8 @@ impl Plugin for TrafficPlugin {
         app.init_resource::<CarColliders>()
             .init_resource::<CarHits>()
             .init_resource::<CarRespawns>()
-            .add_systems(Startup, spawn_cars)
-            .add_systems(Update, (respawn_cars, drive_cars).chain().before(crate::simulate))
+            .add_systems(Startup, load_cars)
+            .add_systems(Update, (prepare_models, respawn_cars, drive_cars).chain().before(crate::simulate))
             .add_systems(Update, damage_cars.after(crate::simulate));
     }
 }
@@ -80,6 +89,8 @@ pub struct Car {
     health: f32,
     /// Set once the car has been yanked out of traffic.
     loose: Option<Loose>,
+    /// Half the size of its collision box (which sits on the street).
+    half: Vec3,
 }
 
 /// A car that's out of traffic, moving under physics rather than along its path.
@@ -105,14 +116,85 @@ pub struct CarHits(pub Vec<(Entity, f32, Vec3)>);
 #[derive(Resource, Default)]
 pub(crate) struct CarRespawns(Vec<f32>);
 
+/// (model file, how common it is, half its size: width, height, length)
+const MODELS: [(&str, f32, Vec3); 6] = [
+    ("cars/sedan.glb", 0.28, Vec3::new(0.92, 0.71, 2.30)),
+    ("cars/taxi.glb", 0.18, Vec3::new(0.92, 0.71, 2.30)),
+    ("cars/hatch.glb", 0.18, Vec3::new(0.90, 0.74, 2.00)),
+    ("cars/pickup.glb", 0.12, Vec3::new(1.02, 0.89, 2.65)),
+    ("cars/van.glb", 0.12, Vec3::new(1.02, 1.07, 2.50)),
+    ("cars/sports.glb", 0.12, Vec3::new(0.97, 0.58, 2.25)),
+];
+/// MODELS index of the taxi, which is always taxi yellow.
+const TAXI: usize = 1;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PartKind {
+    Body,
+    Glass,
+    Trim,
+    Light,
+    Tail,
+    Wheel,
+    Sign,
+}
+
+impl PartKind {
+    /// From a node name like "Sedan_WheelFL".
+    fn from_node(name: &str) -> Option<Self> {
+        let part = name.split_once('_')?.1;
+        [
+            ("Body", PartKind::Body),
+            ("Glass", PartKind::Glass),
+            ("Trim", PartKind::Trim),
+            ("Light", PartKind::Light),
+            ("Tail", PartKind::Tail),
+            ("Wheel", PartKind::Wheel),
+            ("Sign", PartKind::Sign),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| part.starts_with(prefix).then_some(kind))
+    }
+
+    /// Whether a hard knock can send this part flying (the body goes last, with the rest).
+    fn detachable(self) -> bool {
+        matches!(self, PartKind::Glass | PartKind::Wheel | PartKind::Sign)
+    }
+}
+
+/// One car model's parts once its file has loaded, body first.
+#[derive(Default)]
+struct CarModel {
+    parts: Vec<(PartKind, Handle<Mesh>, Transform)>,
+}
+
 #[derive(Resource)]
 struct CarAssets {
-    body: Handle<Mesh>,
-    cabin: Handle<Mesh>,
-    wheel: Handle<Mesh>,
+    files: Vec<Handle<Gltf>>,
+    /// Empty until every file has loaded.
+    models: Vec<CarModel>,
     paints: Vec<Handle<StandardMaterial>>,
+    taxi_paint: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
+    trim: Handle<StandardMaterial>,
+    light: Handle<StandardMaterial>,
+    tail: Handle<StandardMaterial>,
     rubber: Handle<StandardMaterial>,
+    sign: Handle<StandardMaterial>,
+}
+
+impl CarAssets {
+    fn material(&self, kind: PartKind, paint: &Handle<StandardMaterial>) -> Handle<StandardMaterial> {
+        match kind {
+            PartKind::Body => paint.clone(),
+            PartKind::Glass => self.glass.clone(),
+            PartKind::Trim => self.trim.clone(),
+            PartKind::Light => self.light.clone(),
+            PartKind::Tail => self.tail.clone(),
+            PartKind::Wheel => self.rubber.clone(),
+            PartKind::Sign => self.sign.clone(),
+        }
+    }
 }
 
 /// Oriented boxes for every car, rebuilt each frame, used for collisions.
@@ -267,44 +349,76 @@ impl Car {
     }
 }
 
-fn spawn_cars(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let mut rng = StdRng::seed_from_u64(42);
-    let paints: Vec<_> = [
-        Color::srgb(0.95, 0.78, 0.10), // taxi yellow, listed twice so it's common
-        Color::srgb(0.95, 0.78, 0.10),
+fn load_cars(mut commands: Commands, server: Res<AssetServer>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let mut mat = |c: Color, rough: f32, glow: f32| {
+        materials.add(StandardMaterial {
+            base_color: c,
+            perceptual_roughness: rough,
+            emissive: (c.to_linear() * glow).into(),
+            ..default()
+        })
+    };
+    let paints = [
         Color::srgb(0.75, 0.12, 0.10),
         Color::srgb(0.15, 0.25, 0.55),
         Color::srgb(0.85, 0.85, 0.85),
         Color::srgb(0.12, 0.12, 0.14),
         Color::srgb(0.25, 0.45, 0.30),
         Color::srgb(0.55, 0.55, 0.58),
+        Color::srgb(0.90, 0.45, 0.10),
+        Color::srgb(0.45, 0.70, 0.85),
     ]
-    .iter()
-    .map(|&c| {
-        materials.add(StandardMaterial {
-            base_color: c,
-            perceptual_roughness: 0.4,
-            ..default()
-        })
-    })
-    .collect();
+    .map(|c| mat(c, 0.35, 0.0))
+    .to_vec();
     let assets = CarAssets {
-        body: meshes.add(Cuboid::new(CAR_HALF.x * 2.0, 0.8, CAR_HALF.z * 2.0)),
-        cabin: meshes.add(Cuboid::new(1.8, 0.65, 2.2)),
-        wheel: meshes.add(Cylinder::new(0.36, 0.3)),
+        files: MODELS.iter().map(|(file, ..)| server.load(*file)).collect(),
+        models: Vec::new(),
         paints,
-        glass: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.15, 0.2, 0.25),
-            perceptual_roughness: 0.1,
-            ..default()
-        }),
-        rubber: materials.add(Color::srgb(0.05, 0.05, 0.05)),
+        taxi_paint: mat(Color::srgb(0.95, 0.78, 0.10), 0.35, 0.0),
+        glass: mat(Color::srgb(0.12, 0.17, 0.22), 0.1, 0.0),
+        trim: mat(Color::srgb(0.08, 0.08, 0.09), 0.7, 0.0),
+        light: mat(Color::srgb(1.0, 0.95, 0.8), 0.3, 1.5),
+        tail: mat(Color::srgb(0.8, 0.05, 0.05), 0.3, 1.0),
+        rubber: mat(Color::srgb(0.04, 0.04, 0.04), 0.9, 0.0),
+        sign: mat(Color::srgb(1.0, 0.85, 0.2), 0.4, 1.0),
     };
+    commands.insert_resource(assets);
+}
 
+/// Once every car file has loaded, pull out each model's parts, then fill the streets.
+fn prepare_models(
+    mut commands: Commands,
+    mut assets: ResMut<CarAssets>,
+    gltfs: Res<Assets<Gltf>>,
+    nodes: Res<Assets<GltfNode>>,
+    meshes: Res<Assets<GltfMesh>>,
+) {
+    if !assets.models.is_empty() {
+        return;
+    }
+    let mut models = Vec::new();
+    for (i, file) in assets.files.iter().enumerate() {
+        let Some(gltf) = gltfs.get(file) else {
+            return; // still loading
+        };
+        let mut model = CarModel::default();
+        for node in gltf.nodes.iter().filter_map(|n| nodes.get(n)) {
+            let Some(kind) = PartKind::from_node(&node.name) else {
+                warn!("cars: {}: don't know what {} is", MODELS[i].0, node.name);
+                continue;
+            };
+            let Some(mesh) = node.mesh.as_ref().and_then(|m| meshes.get(m)).and_then(|m| m.primitives.first()) else {
+                continue;
+            };
+            model.parts.push((kind, mesh.mesh.clone(), node.transform));
+        }
+        // The body first: damage_cars takes a car's first child for its paint.
+        model.parts.sort_by_key(|(kind, ..)| *kind != PartKind::Body);
+        models.push(model);
+    }
+    assets.models = models;
+
+    let mut rng = StdRng::seed_from_u64(42);
     let centre = IVec2::splat(BLOCKS / 2);
     for _ in 0..CAR_COUNT {
         // Most cars start near the middle of the city, where the player is.
@@ -320,7 +434,18 @@ fn spawn_cars(
         };
         spawn_car(&mut commands, &assets, &mut rng, node);
     }
-    commands.insert_resource(assets);
+}
+
+fn pick_model(rng: &mut impl Rng) -> usize {
+    let total: f32 = MODELS.iter().map(|m| m.1).sum();
+    let mut roll = rng.random_range(0.0..total);
+    for (i, m) in MODELS.iter().enumerate() {
+        if roll < m.1 {
+            return i;
+        }
+        roll -= m.1;
+    }
+    0
 }
 
 /// Spawns a car somewhere along a random street leaving intersection `node`.
@@ -332,6 +457,7 @@ fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, no
         }
     };
     let next = node + dir_step(dir);
+    let model = pick_model(rng);
     let mut car = Car {
         path: vec![lane_point(node, dir, true), lane_point(next, dir, false)],
         seg: 0,
@@ -345,12 +471,17 @@ fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, no
         ghost: 0.0,
         health: CAR_HEALTH,
         loose: None,
+        half: MODELS[model].2,
     };
     car.s = rng.random_range(0.0..car.seg_len());
     car.speed = car.cruise;
 
     let pos = car.position();
-    let paint = assets.paints[rng.random_range(0..assets.paints.len())].clone();
+    let paint = if model == TAXI {
+        assets.taxi_paint.clone()
+    } else {
+        assets.paints[rng.random_range(0..assets.paints.len())].clone()
+    };
     commands
         .spawn((
             Transform::from_translation(pos).looking_to(car.heading(), Vec3::Y),
@@ -358,26 +489,12 @@ fn spawn_car(commands: &mut Commands, assets: &CarAssets, rng: &mut impl Rng, no
             car,
         ))
         .with_children(|c| {
-            c.spawn((
-                Mesh3d(assets.body.clone()),
-                MeshMaterial3d(paint),
-                Transform::from_xyz(0.0, 0.75, 0.0),
-            ));
-            // The front of a car is -Z (Transform::looking_to), so the cabin sits a bit back.
-            c.spawn((
-                CarPart,
-                Mesh3d(assets.cabin.clone()),
-                MeshMaterial3d(assets.glass.clone()),
-                Transform::from_xyz(0.0, 1.45, 0.3),
-            ));
-            for (x, z) in [(-1.0, -1.4), (1.0, -1.4), (-1.0, 1.4), (1.0, 1.4)] {
-                c.spawn((
-                    CarPart,
-                    Mesh3d(assets.wheel.clone()),
-                    MeshMaterial3d(assets.rubber.clone()),
-                    Transform::from_xyz(x, 0.36, z)
-                        .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
-                ));
+            // The models face -Z, like a Transform::looking_to, and sit on the street.
+            for (kind, mesh, at) in &assets.models[model].parts {
+                let mut part = c.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(assets.material(*kind, &paint)), *at));
+                if kind.detachable() {
+                    part.insert(CarPart);
+                }
             }
         });
 }
@@ -458,6 +575,9 @@ fn respawn_cars(
     assets: Res<CarAssets>,
     player: Single<&Transform, With<Player>>,
 ) {
+    if assets.models.is_empty() {
+        return; // the first cars haven't even arrived yet
+    }
     let dt = time.delta_secs();
     let mut rng = rand::rng();
     let here = crate::streets::block_at(player.translation);
@@ -494,7 +614,7 @@ pub(crate) fn drive_cars(
     // Snapshot of everything a car might need to brake for: (position, half length, is_car).
     let mut obstacles: Vec<(Vec3, f32, bool)> = cars
         .iter()
-        .map(|(_, c, tf)| (if c.loose.is_some() { tf.translation } else { c.position() }, CAR_HALF.z, true))
+        .map(|(_, c, tf)| (if c.loose.is_some() { tf.translation } else { c.position() }, c.half.z, true))
         .collect();
     for (tf, ped) in &peds {
         if !matches!(ped.state, PedState::Knocked { .. }) || tf.translation.y < 2.0 {
@@ -507,20 +627,21 @@ pub(crate) fn drive_cars(
 
     colliders.0.clear();
     for (entity, mut car, mut tf) in &mut cars {
+        let half = car.half;
         if let Some(l) = &mut car.loose {
             if !l.replaced {
                 l.replaced = true;
                 respawns.0.push(RESPAWN_DELAY);
             }
-            roll(l, &mut tf, dt, &city, |impact, vel| hits.0.push((entity, impact, vel)));
+            roll(l, &mut tf, half, dt, &city, |impact, vel| hits.0.push((entity, impact, vel)));
             if l.rest > CLEAR_AFTER && tf.translation.distance(player.translation) > CLEAR_DISTANCE {
                 commands.entity(entity).despawn();
                 continue;
             }
             colliders.0.push(CarBox {
-                center: tf.translation + tf.rotation * Vec3::Y * CAR_HALF.y,
+                center: tf.translation + tf.rotation * Vec3::Y * half.y,
                 rot: tf.rotation,
-                half: CAR_HALF,
+                half,
                 vel: l.vel,
                 entity,
             });
@@ -552,7 +673,7 @@ pub(crate) fn drive_cars(
             if lateral > 1.9 {
                 continue;
             }
-            let gap = ahead - CAR_HALF.z - half_len;
+            let gap = ahead - half.z - half_len;
             let allowed = ((gap - SAFE_GAP) / (LOOK_AHEAD - SAFE_GAP) * car.cruise).max(0.0);
             if allowed < limit {
                 limit = allowed;
@@ -600,9 +721,9 @@ pub(crate) fn drive_cars(
         tf.rotation = tf.rotation.slerp(target, (10.0 * dt).min(1.0));
 
         colliders.0.push(CarBox {
-            center: new_pos + Vec3::Y * CAR_HALF.y,
+            center: new_pos + Vec3::Y * half.y,
             rot: tf.rotation,
-            half: CAR_HALF,
+            half,
             vel: heading * car.speed,
             entity,
         });
@@ -611,7 +732,7 @@ pub(crate) fn drive_cars(
 
 /// One step of physics for a loose car: falling, bouncing off buildings and the street,
 /// and rolling on its wheels. `hit` is told about hard knocks (impact speed, velocity).
-fn roll(l: &mut Loose, tf: &mut Transform, dt: f32, city: &City, mut hit: impl FnMut(f32, Vec3)) {
+fn roll(l: &mut Loose, tf: &mut Transform, half: Vec3, dt: f32, city: &City, mut hit: impl FnMut(f32, Vec3)) {
     l.vel.y -= GRAVITY * dt;
     let mut pos = tf.translation + l.vel * dt;
 
@@ -619,9 +740,9 @@ fn roll(l: &mut Loose, tf: &mut Transform, dt: f32, city: &City, mut hit: impl F
     let fwd = tf.rotation * Vec3::NEG_Z;
     let up = tf.rotation * Vec3::Y;
     for k in [-1.2, 0.0, 1.2] {
-        let c = pos + up * CAR_HALF.y + fwd * k;
+        let c = pos + up * half.y + fwd * k;
         for &(min, max) in city.boxes_near(c) {
-            let c = pos + up * CAR_HALF.y + fwd * k;
+            let c = pos + up * half.y + fwd * k;
             if let Some((fixed, n)) = push_sphere_out_of_aabb(c, 1.0, min, max) {
                 pos += fixed - c;
                 let into = l.vel.dot(n);
