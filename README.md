@@ -115,12 +115,37 @@ zips up to a wall and saves a screenshot.
 Esc (or Options on a controller) opens the menu. The game is multiplayer, so it doesn't
 stop time: the world keeps going while you're in it, and Pip just stands there. It has
 mouse sensitivity, controller look speed, invert look, field of view, shadow quality,
-ambient occlusion, bloom, clouds and fullscreen, plus
+ambient occlusion, bloom, clouds, fullscreen and pedestrian voices (see below), plus
 Resume and Quit. Use the arrow keys / WASD or the d-pad to choose and change, Enter or
 Cross to pick, Esc or Circle to go back; or point and click. Settings are saved to
 `settings.txt` in the folder you run the game from. The controls list and the stats line
 (speed, tricks, mayhem counts, fps) only show while the menu is open; trick names and
 lost limbs still pop up during play.
+
+### Pedestrian voices
+
+Pedestrians react out loud when something happens to them: knocked flying by you, a
+car or another flying pedestrian, someone bursting apart beside them, or Pip losing a
+limb (Pip yells about that too). Nothing is canned: a chat model on
+[OpenRouter](https://openrouter.ai/) improvises each line from who the character is
+(every pedestrian has a stable name, age, job and temperament) and what just happened,
+and [Piper](https://github.com/rhasspy/piper) speaks it on your own machine in that
+character's voice (904 to choose from, higher for mice, lower for deer). Lines show as
+subtitles too, and take a second or so to arrive.
+
+To set it up:
+
+1. `./fetch-piper.sh` downloads Piper and its voice (about 165 MB) into `assets/piper/`.
+2. In the pause menu, pick **OpenRouter key** and paste your key (Ctrl+V), then Enter.
+   Or set `OPENROUTER_API_KEY` (or `GRAPPLE_OPENROUTER_KEY`, which `run-windows.sh`
+   passes through to Windows). A key typed in the menu is saved in `settings.txt`.
+3. **Voice chat model** steps through a few fast, cheap models with left/right; pick it
+   to type any OpenRouter model id. Choose a non-reasoning model: reasoning ones are
+   slow, and can use up the line's token allowance thinking.
+
+**Pedestrian voices** turns it all off. Each line is one small chat request (a few
+hundred tokens in, a dozen out); at most four are in flight at once, and each person
+waits a few seconds between lines.
 
 ### Air tricks
 

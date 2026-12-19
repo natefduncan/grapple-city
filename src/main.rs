@@ -51,6 +51,7 @@ mod sound;
 mod streets;
 mod traffic;
 mod tricks;
+mod voices;
 mod voxels;
 mod wallrun;
 mod zip;
@@ -149,6 +150,7 @@ fn main() {
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,
+            voices::VoicesPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()

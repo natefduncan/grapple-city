@@ -5,16 +5,27 @@
 //! pick with Enter / Space or Cross, and back out with Esc or Circle. The mouse works too:
 //! point at a row, click the arrows to change a value, or click the row itself.
 //!
+//! The chat model and OpenRouter key rows take typing: pick the row to start, type or
+//! paste (Ctrl+V), then Enter to keep it or Esc to cancel. Left and right on the chat
+//! model step through a few suggested models.
+//!
 //! While the menu is open it swallows this frame's keyboard, mouse and controller input
 //! (in PreUpdate, before any gameplay system reads it), so nothing leaks into the game.
 
 use bevy::{
-    input::InputSystems,
+    input::{
+        ButtonState, InputSystems,
+        keyboard::{Key, KeyboardInput},
+    },
     prelude::*,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowMode},
 };
 
-use crate::{pad::Pad, settings::Settings, MouseLook};
+use crate::{
+    pad::Pad,
+    settings::{CHAT_MODELS, Settings},
+    MouseLook,
+};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
@@ -28,10 +39,13 @@ enum Item {
     Bloom,
     Clouds,
     Fullscreen,
+    Voices,
+    ChatModel,
+    ApiKey,
     Quit,
 }
 
-const ITEMS: [Item; 11] = [
+const ITEMS: [Item; 14] = [
     Item::Resume,
     Item::MouseSens,
     Item::PadLook,
@@ -42,6 +56,9 @@ const ITEMS: [Item; 11] = [
     Item::Bloom,
     Item::Clouds,
     Item::Fullscreen,
+    Item::Voices,
+    Item::ChatModel,
+    Item::ApiKey,
     Item::Quit,
 ];
 
@@ -58,6 +75,9 @@ impl Item {
             Item::Bloom => "Bloom",
             Item::Clouds => "Clouds",
             Item::Fullscreen => "Fullscreen",
+            Item::Voices => "Pedestrian voices",
+            Item::ChatModel => "Voice chat model",
+            Item::ApiKey => "OpenRouter key",
             Item::Quit => "Quit game",
         }
     }
@@ -75,15 +95,46 @@ impl Item {
             Item::Bloom => s.bloom.name().to_string(),
             Item::Clouds => on_off(s.clouds),
             Item::Fullscreen => on_off(fullscreen),
+            Item::Voices => on_off(s.voices),
+            Item::ChatModel => shorten(&s.chat_model),
+            Item::ApiKey => {
+                if !s.openrouter_key.is_empty() {
+                    mask(&s.openrouter_key)
+                } else if crate::voices::api_key(s).is_some() {
+                    "From environment".into()
+                } else {
+                    "Not set".into()
+                }
+            }
             Item::Resume | Item::Quit => return None,
         })
     }
+}
+
+/// Long model ids, cut down to fit the row.
+fn shorten(text: &str) -> String {
+    const MAX: usize = 26;
+    let n = text.chars().count();
+    if n <= MAX {
+        text.to_string()
+    } else {
+        format!("…{}", text.chars().skip(n - (MAX - 1)).collect::<String>())
+    }
+}
+
+/// A secret, showing only its last few characters.
+fn mask(secret: &str) -> String {
+    let n = secret.chars().count();
+    let tail: String = secret.chars().skip(n.saturating_sub(4)).collect();
+    format!("••••{tail}")
 }
 
 #[derive(Resource, Default)]
 pub struct Menu {
     pub open: bool,
     selected: usize,
+    /// The row being typed into, and what's been typed so far.
+    editing: Option<(usize, String)>,
 }
 
 /// The menu's root node.
@@ -142,22 +193,22 @@ fn build_menu(mut commands: Commands) {
             root.spawn((
                 Node {
                     flex_direction: FlexDirection::Column,
-                    width: Val::Px(460.0),
-                    padding: UiRect::all(Val::Px(22.0)),
-                    row_gap: Val::Px(3.0),
+                    width: Val::Px(660.0),
+                    padding: UiRect::all(Val::Px(18.0)),
+                    row_gap: Val::Px(2.0),
                     border_radius: BorderRadius::all(Val::Px(10.0)),
                     ..default()
                 },
                 BackgroundColor(Color::srgba(0.08, 0.12, 0.16, 0.92)),
             ))
             .with_children(|panel| {
-                panel.spawn((Text::new("Menu"), font(30.0)));
+                panel.spawn((Text::new("Menu"), font(26.0)));
                 panel.spawn((
                     Text::new("The game keeps running while this is open."),
                     font(14.0),
                     TextColor(Color::srgb(0.65, 0.72, 0.78)),
                     Node {
-                        margin: UiRect::bottom(Val::Px(10.0)),
+                        margin: UiRect::bottom(Val::Px(6.0)),
                         ..default()
                     },
                 ));
@@ -168,14 +219,14 @@ fn build_menu(mut commands: Commands) {
                             Node {
                                 justify_content: JustifyContent::SpaceBetween,
                                 align_items: AlignItems::Center,
-                                padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(3.0)),
                                 border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
                             BackgroundColor(Color::NONE),
                         ))
                         .with_children(|row| {
-                            row.spawn((Text::new(item.label()), font(19.0)));
+                            row.spawn((Text::new(item.label()), font(16.0)));
                             if item.value(&Settings::default(), false).is_some() {
                                 row.spawn(Node {
                                     align_items: AlignItems::Center,
@@ -187,7 +238,7 @@ fn build_menu(mut commands: Commands) {
                                         (
                                             Arrow(i, dir),
                                             Text::new(if dir < 0 { "<" } else { ">" }),
-                                            font(19.0),
+                                            font(16.0),
                                             TextColor(Color::srgb(0.55, 0.85, 0.6)),
                                             Node {
                                                 padding: UiRect::axes(Val::Px(6.0), Val::Px(0.0)),
@@ -199,13 +250,14 @@ fn build_menu(mut commands: Commands) {
                                     v.spawn((
                                         ValueText(i),
                                         Text::new(""),
-                                        font(19.0),
+                                        font(16.0),
                                         Node {
                                             min_width: Val::Px(70.0),
                                             justify_content: JustifyContent::Center,
                                             ..default()
                                         },
-                                        TextLayout::justify(Justify::Center),
+                                        // One line, however long (the chat model's name is).
+                                        TextLayout { justify: Justify::Center, linebreak: bevy::text::LineBreak::NoWrap },
                                     ));
                                     v.spawn(arrow(1));
                                 });
@@ -213,11 +265,14 @@ fn build_menu(mut commands: Commands) {
                         });
                 }
                 panel.spawn((
-                    Text::new("Up/Down: choose   Left/Right: change\nEnter / Cross: select   Esc / Circle: back"),
+                    Text::new(
+                        "Up/Down: choose   Left/Right: change\nEnter / Cross: select   Esc / Circle: back\n\
+                         Typing: Ctrl+V pastes, Enter keeps it, Esc cancels",
+                    ),
                     font(13.0),
                     TextColor(Color::srgb(0.65, 0.72, 0.78)),
                     Node {
-                        margin: UiRect::top(Val::Px(12.0)),
+                        margin: UiRect::top(Val::Px(8.0)),
                         ..default()
                     },
                 ));
@@ -251,8 +306,50 @@ fn menu_input(
     mut settings: ResMut<Settings>,
     mut look: ResMut<MouseLook>,
     mut exit: MessageWriter<AppExit>,
+    mut typed: MessageReader<KeyboardInput>,
 ) {
     let (mut window, mut cursor) = window.into_inner();
+    if let Some((row, mut text)) = menu.editing.take() {
+        let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
+        let mut done = None; // Some(true) keeps it, Some(false) cancels
+        for ev in typed.read().filter(|ev| ev.state == ButtonState::Pressed) {
+            match &ev.logical_key {
+                Key::Enter => done = Some(true),
+                Key::Escape => done = Some(false),
+                Key::Backspace => {
+                    text.pop();
+                }
+                _ if ctrl && ev.key_code == KeyCode::KeyV => match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                    Ok(t) => text.push_str(t.trim()),
+                    Err(e) => warn!("couldn't paste: {e}"),
+                },
+                _ if !ctrl => {
+                    if let Some(t) = &ev.text {
+                        text.extend(t.chars().filter(|c| !c.is_control()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for g in &gamepads {
+            if g.just_pressed(GamepadButton::South) {
+                done = Some(true);
+            } else if g.just_pressed(GamepadButton::East) {
+                done = Some(false);
+            }
+        }
+        match done {
+            Some(true) => commit(ITEMS[row], &text, &mut settings),
+            Some(false) => {}
+            None => menu.editing = Some((row, text)),
+        }
+        keys.reset_all();
+        mouse.reset_all();
+        *pad = Pad::default();
+        return;
+    }
+    // Keys typed while not editing mustn't turn up when editing starts.
+    typed.clear();
     let mut ask = Intent::default();
     let key = |k: KeyCode| keys.just_pressed(k);
     ask.toggle = key(KeyCode::Escape) && !menu.open;
@@ -319,6 +416,15 @@ fn menu_input(
                 Some(Action::Quit) => {
                     exit.write(AppExit::Success);
                 }
+                Some(Action::Edit) => {
+                    // Models start from the current one; keys start empty, ready to paste.
+                    let start = match ITEMS[row] {
+                        Item::ChatModel => settings.chat_model.clone(),
+                        _ => String::new(),
+                    };
+                    menu.selected = row;
+                    menu.editing = Some((row, start));
+                }
                 None => {}
             }
         }
@@ -343,6 +449,18 @@ fn menu_input(
 enum Action {
     Close,
     Quit,
+    /// Start typing into the row.
+    Edit,
+}
+
+/// Keeps what was typed into a text row.
+fn commit(item: Item, text: &str, s: &mut Settings) {
+    let text = text.trim();
+    match item {
+        Item::ChatModel if !text.is_empty() => s.chat_model = text.to_string(),
+        Item::ApiKey => s.openrouter_key = text.to_string(),
+        _ => {}
+    }
 }
 
 /// Changes an item by `change` steps (-1 or +1), or picks it when `change` is 0.
@@ -378,6 +496,17 @@ fn apply(item: Item, change: i32, s: &mut Settings, window: &mut Window) -> Opti
             s.shadows = s.shadows.step(if change == 0 { 1 } else { change.signum() }, wrap);
             s.shadows_saved = true;
         }
+        Item::Voices => s.voices = !s.voices,
+        Item::ChatModel => {
+            if change == 0 {
+                return Some(Action::Edit);
+            }
+            let n = CHAT_MODELS.len() as i32;
+            let at = CHAT_MODELS.iter().position(|m| *m == s.chat_model).map_or(-1, |i| i as i32);
+            let next = if at < 0 && change < 0 { n - 1 } else { (at + change.signum()).rem_euclid(n) };
+            s.chat_model = CHAT_MODELS[next as usize].to_string();
+        }
+        Item::ApiKey => return (change == 0).then_some(Action::Edit),
         Item::Fullscreen => {
             window.mode = match window.mode {
                 WindowMode::Windowed => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
@@ -409,7 +538,13 @@ fn show_menu(
     }
     let fullscreen = !matches!(window.mode, WindowMode::Windowed);
     for (v, mut text) in &mut values {
-        let want = ITEMS[v.0].value(&settings, fullscreen).unwrap_or_default();
+        let want = match &menu.editing {
+            Some((row, typed)) if *row == v.0 => {
+                let shown = if ITEMS[v.0] == Item::ApiKey { mask(typed) } else { shorten(typed) };
+                format!("{shown}_")
+            }
+            _ => ITEMS[v.0].value(&settings, fullscreen).unwrap_or_default(),
+        };
         if text.0 != want {
             text.0 = want;
         }
@@ -439,6 +574,18 @@ mod tests {
         assert!((s.mouse_sens - 0.1).abs() < 1e-4);
         assert!(matches!(apply(Item::Quit, 0, &mut s, &mut w), Some(Action::Quit)));
         assert!(apply(Item::Quit, 1, &mut s, &mut w).is_none());
+        // Chat models step through the suggestions, and picking the row starts typing.
+        apply(Item::ChatModel, 1, &mut s, &mut w);
+        assert_eq!(s.chat_model, CHAT_MODELS[1]);
+        apply(Item::ChatModel, -1, &mut s, &mut w);
+        apply(Item::ChatModel, -1, &mut s, &mut w);
+        assert_eq!(s.chat_model, CHAT_MODELS[CHAT_MODELS.len() - 1]);
+        assert!(matches!(apply(Item::ChatModel, 0, &mut s, &mut w), Some(Action::Edit)));
+        commit(Item::ChatModel, "  some/model  ", &mut s);
+        assert_eq!(s.chat_model, "some/model");
+        commit(Item::ChatModel, "", &mut s);
+        assert_eq!(s.chat_model, "some/model");
+        assert_eq!(mask("sk-or-v1-1234abcd"), "••••abcd");
     }
 }
 

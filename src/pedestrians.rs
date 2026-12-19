@@ -32,6 +32,7 @@ use crate::{
     wire::{Reader, Writer},
     world::{self, Mirror, Shared, Shattered},
     injury::{Impacts, Surface},
+    voices::{Bark, Hitter},
     streets::{
         block_at, block_in_grid, corner_from_signs, corner_signs, ground_height,
         push_sphere_out_of_aabb, sidewalk_corner, SIDEWALK_HEIGHT,
@@ -496,6 +497,7 @@ fn shatter_pedestrians(
     parts: MeshParts,
     children: Query<&Children>,
     mut mayhem: ResMut<Mayhem>,
+    mut barks: MessageWriter<Bark>,
 ) {
     let mut rng = rand::rng();
     let here = block_at(player.translation);
@@ -506,6 +508,7 @@ fn shatter_pedestrians(
         splatter(&mut commands, &parts, &children, &debris_assets, e, tf.translation, vel, &mut rng);
         outbox.0.push(NetEvent::Splatted { ped: ped.id, vel });
         mayhem.splattered += 1;
+        barks.write(Bark::Splat { at: tf.translation });
 
         let block = loop {
             let b = IVec2::new(rng.random_range(0..BLOCKS), rng.random_range(0..BLOCKS));
@@ -628,6 +631,7 @@ fn mirror_peds(
     mut peds: Query<(Entity, &mut Pedestrian, &mut Transform)>,
     (parts, children, debris_assets): (MeshParts, Query<&Children>, Res<DebrisAssets>),
     mut mayhem: ResMut<Mayhem>,
+    mut barks: MessageWriter<Bark>,
 ) {
     if shared.host {
         mirror.peds.clear();
@@ -647,6 +651,7 @@ fn mirror_peds(
             let at = peds.get(e).map(|(_, _, tf)| tf.translation).unwrap_or_default();
             splatter(&mut commands, &parts, &children, &debris_assets, e, at, *vel, &mut rng);
             mayhem.splattered += 1;
+            barks.write(Bark::Splat { at });
         }
         shared.heard_peds.remove(id);
     }
@@ -749,12 +754,13 @@ fn runner_hits(ped: &mut Pedestrian, tf: &mut Transform, before: Vec3, now: Vec3
 pub(crate) fn collide(
     time: Res<Time>,
     mut impacts: ResMut<Impacts>,
-    mut peds: Query<(&mut Pedestrian, &mut Transform)>,
+    mut peds: Query<(Entity, &mut Pedestrian, &mut Transform)>,
     mut player: Single<(&mut Player, &Transform), Without<Pedestrian>>,
     remotes: Query<(&RemotePlayer, &Transform), (Without<Pedestrian>, Without<Player>)>,
     cars: Res<CarColliders>,
     mut count: ResMut<KnockCount>,
     mut last_player_pos: Local<Option<Vec3>>,
+    mut barks: MessageWriter<Bark>,
 ) {
     let (ref mut p, ptf) = *player;
     let now = ptf.translation;
@@ -768,17 +774,19 @@ pub(crate) fn collide(
         .collect();
 
     let mut flying: Vec<(Vec3, Vec3)> = Vec::new();
-    for (mut ped, mut tf) in &mut peds {
+    for (e, mut ped, mut tf) in &mut peds {
         // Players
         let rel = (p.vel - ped.vel).length();
         if let Some(new) = runner_hits(&mut ped, &mut tf, before, now, p.vel) {
             impacts.record(rel, Surface::Person);
             count.0 += new as u32;
             p.vel *= 0.93;
+            barks.write(Bark::Hit { ped: e, by: Hitter::Player, speed: rel, already_down: !new });
         }
         for &(from, to, vel) in &others {
             if let Some(new) = runner_hits(&mut ped, &mut tf, from, to, vel) {
                 count.0 += new as u32;
+                barks.write(Bark::Hit { ped: e, by: Hitter::OtherPlayer, speed: vel.length(), already_down: !new });
             }
         }
         let c = tf.translation;
@@ -792,9 +800,9 @@ pub(crate) fn collide(
                 let was_up = matches!(ped.state, PedState::Walking | PedState::GettingUp { .. });
                 if was_up || ped.vel.dot(car.vel.normalize()) < car.vel.length() {
                     let launch = car.vel * 1.2 + Vec3::Y * 5.0;
-                    if ped.knock(launch, car.vel.length()) {
-                        count.0 += 1;
-                    }
+                    let new = ped.knock(launch, car.vel.length());
+                    count.0 += new as u32;
+                    barks.write(Bark::Hit { ped: e, by: Hitter::Car, speed: car.vel.length(), already_down: !new });
                 }
             }
         }
@@ -810,7 +818,7 @@ pub(crate) fn collide(
     if flying.is_empty() {
         return;
     }
-    for (mut ped, tf) in &mut peds {
+    for (e, mut ped, tf) in &mut peds {
         if !matches!(ped.state, PedState::Walking) {
             continue;
         }
@@ -818,6 +826,7 @@ pub(crate) fn collide(
             if fp.distance(tf.translation) < PED_RADIUS * 2.2 {
                 if ped.knock(fv * 0.7 + Vec3::Y * 2.0, fv.length() * 0.7) {
                     count.0 += 1;
+                    barks.write(Bark::Hit { ped: e, by: Hitter::FlyingPerson, speed: fv.length() * 0.7, already_down: false });
                 }
                 break;
             }
@@ -923,6 +932,27 @@ impl Pedestrian {
     /// Index into SPECIES.
     fn species(&self) -> usize {
         self.look[1] as usize % SPECIES.len()
+    }
+
+    /// How many times they've been knocked down.
+    pub(crate) fn hits(&self) -> u8 {
+        self.hits
+    }
+
+    /// "mouse", "fox" or "deer".
+    pub(crate) fn species_name(&self) -> &'static str {
+        let file = SPECIES[self.species()].0;
+        file.trim_start_matches("animals/").trim_end_matches(".glb")
+    }
+
+    /// 0 (smallest) ..= 255 (largest) for their species.
+    pub(crate) fn size(&self) -> u8 {
+        self.look[2]
+    }
+
+    /// On their feet (walking, or getting up).
+    pub(crate) fn is_up(&self) -> bool {
+        !matches!(self.state, PedState::Knocked { .. })
     }
 }
 

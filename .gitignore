@@ -26,3 +26,6 @@ rustc-ice-*.txt
 # Blender backup files
 *.blend1
 settings.txt
+
+# Piper and its voice (fetch-piper.sh downloads them)
+assets/piper/
