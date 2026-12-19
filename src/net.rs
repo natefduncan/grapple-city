@@ -39,7 +39,7 @@ use std::{
 
 use bevy::prelude::*;
 
-use crate::{police::CopInfo, vehicles::RideInfo};
+use crate::{glide::Canopy, police::CopInfo, vehicles::RideInfo};
 use crate::{
     debris::{self, DebrisAssets, MeshParts},
     injury::{Injuries, Limb},
@@ -64,7 +64,7 @@ const SMOOTHING: f32 = 18.0;
 const SNAP_DIST: f32 = 12.0;
 
 const MAGIC: [u8; 4] = *b"GRPL";
-const VERSION: u8 = 11;
+const VERSION: u8 = 12;
 /// What follows the version byte: a player's state, or a batch of the host's cars and
 /// pedestrians.
 const KIND_PLAYER: u8 = 0;
@@ -243,6 +243,8 @@ pub struct RemotePlayer {
     pub ride: Option<RideInfo>,
     /// Their police (see police.rs).
     pub police: Vec<CopInfo>,
+    /// Their glider or parachute, if one's out (see glide.rs).
+    pub canopy: Canopy,
     /// Injuries::to_bits as last received, and as currently shown on the avatar.
     injury: u8,
     shown_injury: u8,
@@ -278,6 +280,7 @@ impl RemotePlayer {
         self.hook2 = s.hook2;
         self.ride = s.ride;
         self.police = s.police.clone();
+        self.canopy = s.canopy;
         self.injury = s.injury;
         self.received = now;
     }
@@ -305,6 +308,8 @@ struct State {
     tow: Option<(Kind, u16, Vec3, Vec3, Vec3)>,
     /// Their density settings, in percent (see density.rs).
     density: [u16; 4],
+    /// Their glider or parachute (see glide.rs).
+    canopy: Canopy,
 }
 
 // ---------- wire format ----------
@@ -314,7 +319,8 @@ struct State {
 // blast count u8, and per blast 3xf32 (where) and f32 (radius); then world id u64, world
 // age f32, seniority f32, tow flag u8 (0 none, 1 car, 2 person) and if set: id u16, then
 // 3x3xf32 (where on it, velocity change, displacement); then the second web, the ride
-// and the police (see `encode`), and last the density settings, 4xu16 percent.
+// and the police (see `encode`), then the density settings, 4xu16 percent, and last the
+// canopy u8 (0 none, 1 glider, 2 parachute).
 // Little-endian throughout. (After the version byte comes a kind byte: 0 for this, 1 for a
 // world packet: sender id u64, then records of tag u8 (0 car, 1 person, 2 car roster,
 // 3 person roster), length u16 and the record: for cars and people, as traffic::write_car
@@ -398,6 +404,7 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
         w.f32(c.yaw);
     }
     s.density.iter().for_each(|&d| w.u16(d));
+    w.u8(s.canopy.to_u8());
     w.0
 }
 
@@ -477,6 +484,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         }
     }
     let density = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
+    let canopy = Canopy::from_u8(r.u8()?);
     let finite = pos.is_finite() && vel.is_finite() && rot.is_finite() && hook.is_finite() && hook2.is_finite();
     if !finite || rot.length_squared() < 0.5 {
         return None;
@@ -496,6 +504,7 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
         world,
         tow,
         density,
+        canopy,
     };
     Some((id, seq, state))
 }
@@ -596,6 +605,7 @@ fn send(
     shared: Res<Shared>,
     mut tow: ResMut<TowOut>,
     settings: Res<crate::settings::Settings>,
+    gear: Res<crate::glide::Gear>,
     player: Single<(&Transform, &Player, &Injuries)>,
     body: Single<&Transform, (With<PlayerBody>, Without<Player>)>,
 ) {
@@ -651,6 +661,7 @@ fn send(
             world: (shared.world_id, shared.world_age, shared.seniority),
             tow: tow.0.take(),
             density: settings.density,
+            canopy: gear.canopy,
         },
     );
     net.send_to_all(&packet);
@@ -951,6 +962,7 @@ fn spawn_remote(
         hook2: s.hook2,
         ride: s.ride,
         police: s.police.clone(),
+        canopy: s.canopy,
         injury: s.injury,
         shown_injury: 0,
         received: now,
@@ -1143,7 +1155,7 @@ fn remote_injuries(
 }
 
 /// Glide each remote player towards where they probably are now, and draw their rope.
-fn animate_remotes(
+pub(crate) fn animate_remotes(
     time: Res<Time>,
     mut remotes: Query<(&mut RemotePlayer, &mut Transform)>,
     mut parts: Query<(&mut Transform, &mut Visibility), Without<RemotePlayer>>,
@@ -1231,6 +1243,7 @@ mod tests {
             world: (99, 12.5, 3.25),
             tow: Some((Kind::Car, 17, Vec3::new(0.0, 0.8, 2.2), Vec3::X, Vec3::new(0.0, 0.1, 0.0))),
             density: [30, 400, 0, 250],
+            canopy: Canopy::Chute,
         };
         let bytes = encode(0xDEAD_BEEF, 42, &s);
         let (id, seq, d) = decode(&bytes).expect("decodes");
@@ -1246,6 +1259,7 @@ mod tests {
         assert_eq!(d.world, s.world);
         assert_eq!(d.tow, s.tow);
         assert_eq!(d.density, s.density);
+        assert_eq!(d.canopy, s.canopy);
 
         let none = encode(1, 1, &State { hook: None, tow: None, ..s });
         assert_eq!(decode(&none).unwrap().2.hook, None);
@@ -1254,13 +1268,13 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"hello").is_none());
-        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None, density: [100; 4] });
+        let mut bytes = encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None, density: [100; 4], canopy: Canopy::None });
         bytes[4] = VERSION + 1;
         assert!(decode(&bytes).is_none());
         bytes[4] = VERSION;
         bytes[5] = KIND_WORLD;
         assert!(decode(&bytes).is_none());
-        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None, density: [100; 4] })[..30];
+        let truncated = &encode(1, 1, &State { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, hook: None, hook2: None, ride: None, police: Vec::new(), injury: 0, events: Vec::new(), damage_digest: 0, damage: Vec::new(), world: (0, 0.0, 0.0), tow: None, density: [100; 4], canopy: Canopy::None })[..30];
         assert!(decode(truncated).is_none());
     }
 }

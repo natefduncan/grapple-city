@@ -66,6 +66,7 @@ mod web2;
 mod juice;
 mod minimap;
 mod foliage;
+mod glide;
 mod particles;
 mod birds;
 mod planes;
@@ -197,6 +198,7 @@ fn main() {
             interiors::InteriorsPlugin,
             arsenal::ArsenalPlugin,
             regions::RegionsPlugin,
+            glide::GlidePlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -669,7 +671,8 @@ const HELP: &str = "Click to capture mouse | Esc: menu | Mouse / arrows: look | 
      RMB: reel in | V / mouse back (hold): second web | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: attack | Tab (hold) / 1-7 / wheel: weapons | G: steal car/plane | R: respawn | T: talk | M: mute | F11: fullscreen\n\
      Controller: L stick move | R stick look | R2 grapple | L2 second web | Circle reel | X jump | L1/L3 sprint | \
      R1 attack | R3 weapon wheel | Square steal car/plane | Triangle respawn | Options menu\n\
-     Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister";
+     Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister\n\
+     In the air: Z glider (look to steer, down to dive, up to flare) | X parachute (WASD to drift) | again to stow | L3: glider, parachute, stow";
 const HINT: &str = "Click to capture the mouse  |  Esc / Options: menu and controls";
 
 #[derive(Resource, Default)]
@@ -1350,6 +1353,7 @@ fn simulate(
     mut car_hits: ResMut<traffic::CarHits>,
     player: Single<(&mut Player, &mut Transform, &injury::Injuries)>,
     riding: Res<vehicles::Riding>,
+    mut gear: ResMut<glide::Gear>,
 ) {
     let (mut p_ref, mut tf, inj) = player.into_inner();
     if inj.is_dead() {
@@ -1436,7 +1440,8 @@ fn simulate(
         if attached > 0 {
             p.wall.clear_block();
         }
-        let gravity_scale = p.wall.update(&mut p.vel, input, dt, !p.grounded, attached > 0);
+        // (No wall running under a glider or parachute.)
+        let gravity_scale = p.wall.update(&mut p.vel, input, dt, !p.grounded, attached > 0 || gear.is_out());
         p.vel.y -= GRAVITY * gravity_scale * dt;
         let mut pull = [0.0; 2];
         if attached > 0 {
@@ -1455,6 +1460,9 @@ fn simulate(
             let new = horiz.lerp(target, (12.0 * dt).min(1.0));
             p.vel.x = new.x;
             p.vel.z = new.z;
+        } else if gear.is_out() {
+            // Under a glider or parachute (see glide.rs).
+            gear.step(&mut p.vel, input, rig.yaw, rig.pitch, dt);
         } else if p.wall.running_on().is_none() {
             // (Steering on a wall is handled by the wall run.)
             p.vel += input * AIR_CONTROL * dt;
@@ -1701,6 +1709,7 @@ fn update_visuals(
     avatar: Query<&anim::PipAvatar>,
     body_children: Single<&Children, With<PlayerBody>>,
     mut hand: ResMut<RightHand>,
+    gear: Res<glide::Gear>,
 ) {
     let (ptf, p) = *player;
 
@@ -1726,6 +1735,8 @@ fn update_visuals(
     } else {
         Vec3::new(-rig.yaw.sin(), 0.0, -rig.yaw.cos())
     };
+    // Under a hang glider Pip lies forward in the harness, head first.
+    let up = if gear.canopy == glide::Canopy::Glider { (Vec3::Y * 0.6 + facing).normalize() } else { up };
     let side = facing.cross(up).normalize_or(Vec3::X);
     let fwd = up.cross(side);
     let target = Transform::default().looking_to(fwd, up).rotation;

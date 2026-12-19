@@ -1,6 +1,6 @@
 //! Air tricks: three goofy animations made in Blender (art/pip.blend) and shipped in
 //! assets/pip.glb. You can only pull one off in mid-air with no rope out and no wall
-//! under your feet, and only one at a time.
+//! under your feet (nor a glider or parachute over your head), and only one at a time.
 //!
 //!   Q / D-pad up     Lily Pad Flip    tucked front flip that ends in a ta-da
 //!   E / D-pad L, R   Starfish Roll    splayed-out barrel roll, flutter-kicking
@@ -61,6 +61,7 @@ fn do_tricks(
     keys: Res<ButtonInput<KeyCode>>,
     pad: Res<Pad>,
     grapple: Res<Grapple>,
+    gear: Res<crate::glide::Gear>,
     clips: Res<PipClips>,
     mut state: ResMut<TrickState>,
     player: Single<(&Player, &Injuries)>,
@@ -103,7 +104,7 @@ fn do_tricks(
         return;
     };
     let in_the_air = !p.grounded && p.wall.running_on().is_none();
-    let not_webbing = matches!(*grapple, Grapple::Idle);
+    let not_webbing = matches!(*grapple, Grapple::Idle) && !gear.is_out();
     if !in_the_air || !not_webbing || inj.is_dead() {
         return;
     }

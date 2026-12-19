@@ -34,7 +34,7 @@ pub fn hook_end(g: &Grapple) -> Option<Vec3> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn web2_input(
+pub(crate) fn web2_input(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     pad: Res<Pad>,
