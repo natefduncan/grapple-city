@@ -36,7 +36,8 @@ if ! cp "target/$TARGET/$PROFILE/grapple_city.exe" "$DEST/" 2>/dev/null; then
     exit 1
 fi
 # The sky (and any other assets) are loaded from assets/ next to the exe.
-cp -r assets "$DEST/"
+# -u: only what changed (assets/piper is big; see fetch-piper.sh).
+cp -ru assets "$DEST/"
 
 # Forward GRAPPLE_* variables to Windows.
 fwd=()

@@ -273,6 +273,34 @@ pub fn play(commands: &mut Commands, sfx: Sfx, at: Option<Vec3>, volume: f32) {
     });
 }
 
+/// Plays speech: mono `samples` at `rate` Hz, from `by` (it follows them about), or as
+/// the player's own voice if `None`. `pitch` above 1 speeds it up and raises it.
+pub fn speak(commands: &mut Commands, samples: Vec<f32>, rate: u32, by: Option<Entity>, volume: f32, pitch: f32) {
+    commands.queue(move |world: &mut World| {
+        if by.is_some_and(|e| world.get_entity(e).is_err()) {
+            return;
+        }
+        // Clips play at RATE, so the speed also converts from the speech's own rate.
+        let speed = pitch * rate as f32 / RATE as f32;
+        let secs = samples.len() as f32 / rate as f32 / pitch;
+        let handle = world.resource_mut::<Assets<Clip>>().add(Clip(samples.into()));
+        let mut settings = PlaybackSettings::DESPAWN
+            .with_volume(Volume::Linear(volume.max(0.0) * MASTER))
+            .with_speed(speed);
+        settings.muted = world.resource::<Muted>().0;
+        let expires = Expires(secs + 0.5);
+        match by {
+            Some(parent) => {
+                let settings = settings.with_spatial(true).with_spatial_scale(SpatialScale::new(1.0 / 16.0));
+                world.spawn((AudioPlayer(handle), settings, expires, Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(parent)));
+            }
+            None => {
+                world.spawn((AudioPlayer(handle), settings, expires));
+            }
+        }
+    });
+}
+
 /// Loops `sfx` on `parent` (say, a rocket) until the parent is despawned.
 pub fn attach_loop(commands: &mut Commands, parent: Entity, sfx: Sfx, volume: f32) {
     commands.queue(move |world: &mut World| {

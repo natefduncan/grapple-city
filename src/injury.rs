@@ -173,6 +173,7 @@ pub(crate) fn apply_injuries(
     mut visibility: Query<&mut Visibility>,
     parts: MeshParts,
     children: Query<&Children>,
+    mut barks: MessageWriter<crate::voices::Bark>,
 ) {
     let (mut inj, p, tf) = player.into_inner();
     let dt = time.delta_secs();
@@ -209,6 +210,7 @@ pub(crate) fn apply_injuries(
         inj.dead = Some(0.0);
         *grapple = Grapple::Idle;
         mayhem.deaths += 1;
+        barks.write(crate::voices::Bark::PlayerDied { at: tf.translation });
         info!("player died: impact {:.0} m/s", hit.worst);
         return;
     }
@@ -236,6 +238,13 @@ pub(crate) fn apply_injuries(
         *grapple = Grapple::Idle;
     }
     info!("player lost {}: impact {:.0} m/s", LIMB_NAMES[limb as usize], hit.worst);
+    barks.write(crate::voices::Bark::LimbLost {
+        limb: LIMB_NAMES[limb as usize],
+        left: inj.arms() + inj.legs(),
+        speed: hit.worst,
+        landing: hit.landing,
+        at: tf.translation,
+    });
 }
 
 /// While dead, follow the body around; respawn after a delay or on R.

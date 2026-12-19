@@ -7,6 +7,15 @@ use crate::shadows::ShadowQuality;
 
 const FILE: &str = "settings.txt";
 
+/// Chat models the menu steps through (any OpenRouter model id can be typed in instead).
+/// Fast, cheap, non-reasoning models suit: a line is wanted within a second or so.
+pub const CHAT_MODELS: [&str; 4] = [
+    "anthropic/claude-haiku-5.5",
+    "google/gemini-3.5-flash-lite",
+    "mistralai/mistral-5-flash",
+    "deepseek/deepseek-v4.1-flash-1214",
+];
+
 #[derive(Resource, Clone, PartialEq, Debug)]
 pub struct Settings {
     /// Multiplier on the mouse look speed.
@@ -19,6 +28,12 @@ pub struct Settings {
     pub fov: f32,
     /// Realtime sun shadows.
     pub shadows: ShadowQuality,
+    /// Pedestrians react out loud (see voices.rs).
+    pub voices: bool,
+    /// The OpenRouter chat model that writes their lines.
+    pub chat_model: String,
+    /// OpenRouter API key. Empty: use OPENROUTER_API_KEY from the environment instead.
+    pub openrouter_key: String,
     /// Whether the settings file chose the shadow quality (if not, software renderers
     /// start with shadows off). Not saved itself.
     pub shadows_saved: bool,
@@ -32,6 +47,9 @@ impl Default for Settings {
             invert_y: false,
             fov: 70.0,
             shadows: ShadowQuality::default(),
+            voices: true,
+            chat_model: CHAT_MODELS[0].to_string(),
+            openrouter_key: String::new(),
             shadows_saved: false,
         }
     }
@@ -59,6 +77,9 @@ impl Settings {
                 "pad_look" => self.pad_look = num.map_or(self.pad_look, |v| v.clamp(0.1, 5.0)),
                 "invert_y" => self.invert_y = value == "true",
                 "fov" => self.fov = num.map_or(self.fov, |v| v.clamp(40.0, 120.0)),
+                "voices" => self.voices = value != "false",
+                "chat_model" if !value.is_empty() => self.chat_model = value.to_string(),
+                "openrouter_key" => self.openrouter_key = value.to_string(),
                 "shadows" => {
                     if let Some(q) = ShadowQuality::from_name(value) {
                         self.shadows = q;
@@ -72,12 +93,15 @@ impl Settings {
 
     fn to_text(&self) -> String {
         format!(
-            "mouse_sens = {}\npad_look = {}\ninvert_y = {}\nfov = {}\nshadows = {}\n",
+            "mouse_sens = {}\npad_look = {}\ninvert_y = {}\nfov = {}\nshadows = {}\nvoices = {}\nchat_model = {}\nopenrouter_key = {}\n",
             self.mouse_sens,
             self.pad_look,
             self.invert_y,
             self.fov,
-            self.shadows.name()
+            self.shadows.name(),
+            self.voices,
+            self.chat_model,
+            self.openrouter_key,
         )
     }
 }
@@ -111,6 +135,9 @@ mod tests {
             invert_y: true,
             fov: 85.0,
             shadows: ShadowQuality::High,
+            voices: false,
+            chat_model: "some/model-id:free".into(),
+            openrouter_key: "sk-or-v1-abc".into(),
             shadows_saved: true,
         };
         let mut back = Settings::default();
