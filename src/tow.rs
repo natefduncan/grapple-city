@@ -50,11 +50,14 @@ pub struct Grabbable {
     pub radius: f32,
     /// What ropes did to it since its owner last looked: velocity change.
     pub tug: Vec3,
+    /// For things the host keeps (planes): an id that's the same in every game, so a
+    /// follower's rope can pull on the host's copy (as with cars: see world::TowOut).
+    pub net: Option<u16>,
 }
 
 impl Grabbable {
     pub fn new(mass: f32, radius: f32) -> Self {
-        Self { vel: Vec3::ZERO, mass, radius, tug: Vec3::ZERO }
+        Self { vel: Vec3::ZERO, mass, radius, tug: Vec3::ZERO, net: None }
     }
 }
 
@@ -237,15 +240,13 @@ fn apply_one(
             car.tow(dv, tf.rotation * (local - Vec3::Y * CAR_HALF.y));
             car.id()
         }),
-        Kind::Prop => {
-            // Props see to telling anyone else themselves (planes do: planes.rs).
-            if let Ok((mut tf, mut g)) = props.get_mut(h.body.entity) {
-                tf.translation += dx;
-                g.vel += dv;
-                g.tug += dv;
-            }
-            None
-        }
+        Kind::Prop => props.get_mut(h.body.entity).ok().and_then(|(mut tf, mut g)| {
+            tf.translation += dx;
+            g.vel += dv;
+            g.tug += dv;
+            // Only the host's things need telling (the rest are ours alone).
+            g.net
+        }),
     };
     h.tug = Vec3::ZERO;
     h.pull = Vec3::ZERO;
@@ -263,6 +264,7 @@ pub fn apply_remote(
     mut tows: ResMut<TowIn>,
     mut peds: Query<(&mut Transform, &mut Pedestrian)>,
     mut cars: Query<(&mut Transform, &mut Car), Without<Pedestrian>>,
+    mut props: Query<(&mut Transform, &mut Grabbable), (Without<Pedestrian>, Without<Car>)>,
 ) {
     for (kind, id, local, dv, dx) in tows.0.drain(..) {
         match kind {
@@ -272,7 +274,13 @@ pub fn apply_remote(
                     ped.tug(dv);
                 }
             }
-            Kind::Prop => {}
+            Kind::Prop => {
+                if let Some((mut tf, mut g)) = props.iter_mut().find(|(_, g)| g.net == Some(id)) {
+                    tf.translation += dx;
+                    g.vel += dv;
+                    g.tug += dv;
+                }
+            }
             Kind::Car => {
                 if let Some((mut tf, mut car)) = cars.iter_mut().find(|(_, c)| c.id() == id) {
                     tf.translation += dx;

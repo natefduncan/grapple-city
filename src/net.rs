@@ -343,7 +343,11 @@ fn encode(id: u64, seq: u32, s: &State) -> Vec<u8> {
     w.f32(s.world.2);
     match s.tow {
         Some((kind, id, local, dv, pull)) => {
-            w.u8(if kind == Kind::Car { 1 } else { 2 });
+            w.u8(match kind {
+                Kind::Car => 1,
+                Kind::Person => 2,
+                Kind::Prop => 3,
+            });
             w.u16(id);
             w.vec3(local);
             w.vec3(dv);
@@ -402,7 +406,17 @@ fn decode(buf: &[u8]) -> Option<(u64, u32, State)> {
     let world = (r.u64()?, r.f32()?, r.f32()?);
     let tow = match r.u8()? {
         0 => None,
-        k => Some((if k == 1 { Kind::Car } else { Kind::Person }, r.u16()?, r.vec3()?, r.vec3()?, r.vec3()?)),
+        k => Some((
+            match k {
+                1 => Kind::Car,
+                2 => Kind::Person,
+                _ => Kind::Prop,
+            },
+            r.u16()?,
+            r.vec3()?,
+            r.vec3()?,
+            r.vec3()?,
+        )),
     };
     let has_hook2 = r.u8()? != 0;
     let hook2 = r.vec3()?;

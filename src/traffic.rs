@@ -137,7 +137,7 @@ struct Loose {
 /// A piece that can be knocked off a car (glass, wheels, a sign; the body goes last): its
 /// bit in `Car::parts`.
 #[derive(Component)]
-struct CarPart(u8);
+pub(crate) struct CarPart(u8);
 
 /// Hits on cars this frame: (car, impact speed, the hitter's velocity).
 #[derive(Resource, Default)]
@@ -784,7 +784,7 @@ fn remote_rams(
 
 /// Applies this frame's hits: dents knock parts off, and a car out of health breaks up.
 #[allow(clippy::too_many_arguments)]
-fn damage_cars(
+pub(crate) fn damage_cars(
     mut commands: Commands,
     shared: Res<Shared>,
     mut hits: ResMut<CarHits>,

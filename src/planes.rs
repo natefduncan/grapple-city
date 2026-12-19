@@ -1,0 +1,556 @@
+//! Planes: up to two light aircraft circling above the rooftops.
+//!
+//! A plane cruises just under the clouds, wandering, and turns back for the middle when
+//! it nears the edge of the map. It climbs over anything tall in its way, but a rope can
+//! drag it down (it's heavy, though: hook one and mostly it takes you for a ride). It
+//! counts as a car for collisions (see traffic::CarColliders), so you bump off it, people
+//! are knocked down by it, and rockets hit it. If it hits a building, the ground or the
+//! other plane, or takes a rocket, it blows up, and a new one comes in at the edge of the
+//! map a little later.
+//!
+//! The model is made here out of boxes. In multiplayer the host flies the real planes
+//! (as with cars, see world.rs) and streams them; followers fly their copies along and
+//! ease them onto the host's. A follower's rope pulls on the host's plane through
+//! world::TowOut (planes carry a network id in their `Grabbable`).
+
+use bevy::prelude::*;
+use rand::Rng;
+
+use crate::{
+    city::City,
+    debris::{self, DebrisAssets, MeshParts},
+    minimap::MapDot,
+    net::{NetEvent, Outbox},
+    streets::ground_height,
+    tow::Grabbable,
+    traffic::{CarBox, CarColliders, CarHits},
+    weapons::Blasts,
+    wire::{Reader, Writer},
+    world::{Extras, GoneIn, Mirror, Shared, GONE_PLANE, TAG_PLANE},
+    BLOCKS, BLOCK_SIZE,
+};
+
+pub const MAX_PLANES: usize = 2;
+const SPEED: f32 = 34.0;
+/// Cruising height: above the tallest towers, below the clouds.
+const ALTITUDE: f32 = 168.0;
+/// Fastest turn, rad/s.
+const TURN_RATE: f32 = 0.35;
+/// How quickly a plane gets back on course after being pulled about (1/s).
+const RECOVER: f32 = 0.5;
+/// Relative to the player's (a car is 8).
+const MASS: f32 = 60.0;
+/// A hit this hard (m/s, as cars count it) brings a plane down: a rocket does.
+const DESTROY_IMPACT: f32 = 30.0;
+/// A new plane comes in this long after one is lost.
+const RESPAWN_AFTER: f32 = 6.0;
+const SEND_EVERY: f32 = 0.1;
+/// Rocket id used for a crash's explosion over the network (no rocket has it).
+pub const CRASH_BLAST: u32 = u32::MAX;
+const EDGE: f32 = BLOCKS as f32 * BLOCK_SIZE * 0.5;
+
+/// The plane's boxes, for collisions: (centre offset, half size). Nose is -Z.
+const BOXES: [(Vec3, Vec3); 2] = [
+    (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.1, 7.2)),
+    (Vec3::new(0.0, -0.2, -0.5), Vec3::new(8.0, 0.3, 1.3)),
+];
+/// Points that must stay out of buildings: nose, tail, wingtips, belly.
+const PROBES: [Vec3; 5] = [
+    Vec3::new(0.0, 0.0, -7.6),
+    Vec3::new(0.0, 2.5, 6.5),
+    Vec3::new(8.0, -0.2, -0.5),
+    Vec3::new(-8.0, -0.2, -0.5),
+    Vec3::new(0.0, -1.1, 0.0),
+];
+
+#[derive(Component)]
+pub struct Plane {
+    pub id: u16,
+    /// Where it's heading (yaw), and the point it's making for.
+    heading: f32,
+    goal: Vec2,
+    /// Followers: the host's latest word (position, rotation).
+    target: Option<(Vec3, Quat)>,
+}
+
+#[derive(Resource)]
+struct PlaneAssets {
+    cube: Handle<Mesh>,
+    body: Handle<StandardMaterial>,
+    trim: [Handle<StandardMaterial>; 3],
+    glass: Handle<StandardMaterial>,
+    red: Handle<StandardMaterial>,
+    green: Handle<StandardMaterial>,
+}
+
+/// The host: planes due to come in, as seconds to wait.
+#[derive(Resource, Default)]
+struct Due(Vec<f32>);
+
+pub struct PlanesPlugin;
+
+impl Plugin for PlanesPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(Due(vec![0.5, 3.0]))
+            .add_systems(Startup, setup_planes)
+            .add_systems(
+                Update,
+                (mirror_planes, gone_planes, spawn_due, fly_planes, send_planes)
+                    .chain()
+                    .after(crate::traffic::drive_cars)
+                    .before(crate::simulate),
+            )
+            .add_systems(
+                Update,
+                damage_planes.after(crate::weapons::explode).before(crate::traffic::damage_cars),
+            );
+    }
+}
+
+fn setup_planes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let mut mat = |c: Color| materials.add(StandardMaterial { base_color: c, perceptual_roughness: 0.6, ..default() });
+    let body = mat(Color::srgb(0.92, 0.92, 0.9));
+    let trim = [Color::srgb(0.8, 0.15, 0.12), Color::srgb(0.12, 0.3, 0.7), Color::srgb(0.95, 0.65, 0.1)].map(&mut mat);
+    let glass = mat(Color::srgb(0.08, 0.1, 0.14));
+    let light = |c: LinearRgba, materials: &mut Assets<StandardMaterial>| {
+        materials.add(StandardMaterial { base_color: Color::BLACK, emissive: c * 3000.0, ..default() })
+    };
+    commands.insert_resource(PlaneAssets {
+        cube: meshes.add(Cuboid::from_length(1.0)),
+        body,
+        trim,
+        glass,
+        red: light(LinearRgba::rgb(1.0, 0.05, 0.02), &mut materials),
+        green: light(LinearRgba::rgb(0.05, 1.0, 0.1), &mut materials),
+    });
+}
+
+/// Builds a plane out of boxes. Its id picks the colour of its trim.
+fn spawn_plane(commands: &mut Commands, assets: &PlaneAssets, id: u16, at: Vec3, heading: f32) -> Entity {
+    let dir = Vec3::new(heading.cos(), 0.0, heading.sin());
+    let mut g = Grabbable::new(MASS, 6.5);
+    g.vel = dir * SPEED;
+    g.net = Some(id);
+    let trim = assets.trim[id as usize % 3].clone();
+    let part = |b: &mut ChildSpawnerCommands, mat: &Handle<StandardMaterial>, at: Vec3, size: Vec3| {
+        b.spawn((Mesh3d(assets.cube.clone()), MeshMaterial3d(mat.clone()), Transform::from_translation(at).with_scale(size)));
+    };
+    commands
+        .spawn((
+            Plane { id, heading, goal: Vec2::ZERO, target: None },
+            g,
+            MapDot { color: Color::srgb(0.4, 0.85, 1.0), size: 9.0 },
+            Transform::from_translation(at).looking_to(dir, Vec3::Y),
+            Visibility::default(),
+        ))
+        .with_children(|b| {
+            // The body first: debris takes the first part's colour for sparks.
+            part(b, &assets.body, Vec3::ZERO, Vec3::new(1.8, 2.0, 12.0));
+            part(b, &assets.body, Vec3::new(0.0, -0.1, -6.6), Vec3::new(1.3, 1.4, 1.4));
+            part(b, &assets.glass, Vec3::new(0.0, 0.75, -4.6), Vec3::new(1.5, 0.6, 1.8));
+            part(b, &trim, Vec3::new(0.0, 0.05, 0.0), Vec3::new(1.85, 0.35, 11.0));
+            // Wings, tail.
+            part(b, &assets.body, Vec3::new(0.0, -0.2, -0.5), Vec3::new(16.0, 0.25, 2.6));
+            part(b, &trim, Vec3::new(0.0, 2.1, 5.4), Vec3::new(0.25, 2.8, 2.2));
+            part(b, &assets.body, Vec3::new(0.0, 0.6, 5.7), Vec3::new(6.0, 0.2, 1.5));
+            // Engines under the wings, and the lights on their tips.
+            for side in [-1.0, 1.0] {
+                part(b, &trim, Vec3::new(3.6 * side, -0.85, -1.0), Vec3::new(0.9, 0.9, 2.4));
+                let light = if side < 0.0 { &assets.red } else { &assets.green };
+                part(b, light, Vec3::new(8.05 * side, -0.2, -0.5), Vec3::splat(0.3));
+            }
+        })
+        .id()
+}
+
+/// A point to make for, somewhere over the city.
+fn new_goal(rng: &mut impl Rng) -> Vec2 {
+    Vec2::new(rng.random_range(-0.6..0.6), rng.random_range(-0.6..0.6)) * EDGE
+}
+
+/// The host: brings in planes that are due, from the edge of the map.
+fn spawn_due(
+    mut commands: Commands,
+    time: Res<Time>,
+    shared: Res<Shared>,
+    assets: Res<PlaneAssets>,
+    mut due: ResMut<Due>,
+    planes: Query<&Plane>,
+) {
+    if !shared.host {
+        return;
+    }
+    let count = planes.iter().count();
+    // Never more than MAX_PLANES, coming or here.
+    due.0.truncate(MAX_PLANES.saturating_sub(count));
+    let dt = time.delta_secs();
+    let mut rng = rand::rng();
+    let mut next = planes.iter().map(|p| p.id + 1).max().unwrap_or(0);
+    due.0.retain_mut(|t| {
+        *t -= dt;
+        if *t > 0.0 {
+            return true;
+        }
+        let a = rng.random_range(0.0..std::f32::consts::TAU);
+        let at = Vec3::new(a.cos() * EDGE * 1.15, ALTITUDE + rng.random_range(-4.0..4.0), a.sin() * EDGE * 1.15);
+        // Heading in, across the middle.
+        let inward = (-at.xz()).normalize();
+        let heading = inward.y.atan2(inward.x) + rng.random_range(-0.4..0.4);
+        spawn_plane(&mut commands, &assets, next, at, heading);
+        next += 1;
+        false
+    });
+}
+
+/// Is any part of the plane inside a building or under the ground?
+fn crashed(city: &City, tf: &Transform) -> bool {
+    PROBES.iter().any(|&p| {
+        let p = tf.transform_point(p);
+        p.y < ground_height(p) || city.boxes_near(p).any(|&(min, max)| p.cmpge(min).all() && p.cmple(max).all())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fly_planes(
+    mut commands: Commands,
+    time: Res<Time>,
+    city: Res<City>,
+    shared: Res<Shared>,
+    mut colliders: ResMut<CarColliders>,
+    mut planes: Query<(Entity, &mut Plane, &mut Grabbable, &mut Transform)>,
+    mut crash: CrashParams,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let mut rng = rand::rng();
+    let mut lost: Vec<Entity> = Vec::new();
+    for (e, mut plane, mut g, mut tf) in &mut planes {
+        g.tug = Vec3::ZERO;
+        if !shared.host {
+            // Fly along, and ease onto where the host says it is.
+            tf.translation += g.vel * dt;
+            if let Some((pos, rot)) = plane.target {
+                let off = pos - tf.translation;
+                tf.translation += if off.length() > 30.0 { off } else { off * (4.0 * dt).min(1.0) };
+                tf.rotation = tf.rotation.slerp(rot, (6.0 * dt).min(1.0));
+            }
+        } else {
+            let pos = tf.translation;
+            // Pick a new point to make for when it's reached, or when nearing the edge.
+            let near_edge = pos.x.abs() > EDGE * 0.85 || pos.z.abs() > EDGE * 0.85;
+            if plane.goal == Vec2::ZERO || pos.xz().distance(plane.goal) < 60.0 || (near_edge && plane.goal.length() > EDGE * 0.7) {
+                plane.goal = new_goal(&mut rng);
+            }
+            let want = plane.goal - pos.xz();
+            let want = want.y.atan2(want.x);
+            let turn = (want - plane.heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            let yaw_rate = turn.clamp(-TURN_RATE, TURN_RATE);
+            plane.heading += yaw_rate * dt;
+            let fwd = Vec3::new(plane.heading.cos(), 0.0, plane.heading.sin());
+            // Climb over anything tall ahead, otherwise hold height.
+            let mut height = ALTITUDE;
+            for d in [20.0, 45.0, 70.0] {
+                let ahead = pos + fwd * d;
+                for &(_, max) in city.boxes_near(ahead) {
+                    height = height.max(max.y + 12.0);
+                }
+            }
+            let desired = fwd * SPEED + Vec3::Y * ((height - pos.y) * 0.4).clamp(-8.0, 12.0);
+            // Rope pulls knock it off course; it comes back gradually.
+            g.vel = g.vel.lerp(desired, 1.0 - (-RECOVER * dt).exp());
+            tf.translation += g.vel * dt;
+            let bank = Quat::from_rotation_z(-yaw_rate * 1.6);
+            let face = Transform::default().looking_to(g.vel.normalize_or(fwd), Vec3::Y).rotation * bank;
+            tf.rotation = tf.rotation.slerp(face, (3.0 * dt).min(1.0));
+            if crashed(&city, &tf) {
+                lost.push(e);
+            }
+        }
+        for (offset, half) in BOXES {
+            colliders.0.push(CarBox { center: tf.transform_point(offset), rot: tf.rotation, half, vel: g.vel, entity: e });
+        }
+    }
+    // Two planes meeting.
+    if shared.host {
+        let all: Vec<(Entity, Vec3)> = planes.iter().map(|(e, _, _, tf)| (e, tf.translation)).collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                if a.1.distance(b.1) < 12.0 {
+                    lost.extend([a.0, b.0]);
+                }
+            }
+        }
+    }
+    lost.sort();
+    lost.dedup();
+    for e in lost {
+        if let Ok((_, plane, g, tf)) = planes.get(e) {
+            destroy(&mut commands, &mut crash, e, plane.id, tf.translation, g.vel);
+        }
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct CrashParams<'w, 's> {
+    blasts: ResMut<'w, Blasts>,
+    outbox: ResMut<'w, Outbox>,
+    due: ResMut<'w, Due>,
+    parts: MeshParts<'w, 's>,
+    children: Query<'w, 's, &'static Children>,
+    debris_assets: Res<'w, DebrisAssets>,
+}
+
+/// The host: a plane is lost. It blows up (for everyone: the blast goes out like a
+/// rocket's), breaks apart, and another is sent for.
+fn destroy(commands: &mut Commands, crash: &mut CrashParams, e: Entity, id: u16, at: Vec3, vel: Vec3) {
+    crash.blasts.0.push(at);
+    crash.outbox.0.push(NetEvent::Explode { rocket: CRASH_BLAST, at });
+    crash.outbox.0.push(NetEvent::Gone { what: GONE_PLANE, id, vel });
+    break_up(commands, &crash.parts, &crash.children, &crash.debris_assets, e, at, vel);
+    crash.due.0.push(RESPAWN_AFTER);
+}
+
+fn break_up(commands: &mut Commands, parts: &MeshParts, children: &Query<&Children>, assets: &DebrisAssets, e: Entity, at: Vec3, vel: Vec3) {
+    let mut rng = rand::rng();
+    debris::shatter(commands, parts, children, e, vel * 0.6, 14.0, 0.8, &mut rng);
+    debris::burst(commands, assets, None, at, vel * 0.3, 0, 0.0, &mut rng);
+    commands.entity(e).despawn();
+}
+
+/// The host: rockets and rams. Anything that would wreck a car brings a plane down.
+fn damage_planes(
+    mut commands: Commands,
+    shared: Res<Shared>,
+    hits: Res<CarHits>,
+    mut planes: Query<(&Plane, &mut Grabbable, &Transform)>,
+    mut crash: CrashParams,
+) {
+    let mut lost: Vec<(Entity, u16, Vec3, Vec3)> = Vec::new();
+    for &(e, impact, vel) in &hits.0 {
+        let Ok((plane, mut g, tf)) = planes.get_mut(e) else {
+            continue;
+        };
+        g.vel += vel / MASS;
+        if shared.host && impact >= DESTROY_IMPACT && !lost.iter().any(|l| l.0 == e) {
+            lost.push((e, plane.id, tf.translation, g.vel));
+        }
+    }
+    for (e, id, at, vel) in lost {
+        destroy(&mut commands, &mut crash, e, id, at, vel);
+    }
+}
+
+/// Followers: planes the host lost.
+fn gone_planes(
+    mut commands: Commands,
+    mut gone: ResMut<GoneIn>,
+    planes: Query<(Entity, &Plane, &Transform)>,
+    parts: MeshParts,
+    children: Query<&Children>,
+    assets: Res<DebrisAssets>,
+) {
+    gone.0.retain(|&(what, id, vel)| {
+        if what != GONE_PLANE {
+            return true;
+        }
+        if let Some((e, _, tf)) = planes.iter().find(|(_, p, _)| p.id == id) {
+            break_up(&mut commands, &parts, &children, &assets, e, tf.translation, vel);
+        }
+        false
+    });
+}
+
+/// Record: kind 0, id, heading, position, rotation, velocity.
+fn write_plane(p: &Plane, g: &Grabbable, tf: &Transform, w: &mut Writer) {
+    w.u8(0);
+    w.u16(p.id);
+    w.f32(p.heading);
+    w.vec3(tf.translation);
+    w.quat(tf.rotation);
+    w.vec3(g.vel);
+}
+
+fn read_plane(bytes: &[u8]) -> Option<(u16, f32, Vec3, Quat, Vec3)> {
+    let mut r = Reader(bytes);
+    if r.u8()? != 0 {
+        return None;
+    }
+    let rec = (r.u16()?, r.f32()?, r.vec3()?, r.quat()?.normalize(), r.vec3()?);
+    (rec.2.is_finite() && rec.4.is_finite() && rec.3.is_finite()).then_some(rec)
+}
+
+fn send_planes(
+    time: Res<Time>,
+    shared: Res<Shared>,
+    mut extras: ResMut<Extras>,
+    planes: Query<(&Plane, &Grabbable, &Transform)>,
+    mut timer: Local<f32>,
+) {
+    *timer -= time.delta_secs();
+    if !shared.host || *timer > 0.0 {
+        return;
+    }
+    *timer = SEND_EVERY;
+    for (p, g, tf) in &planes {
+        let mut w = Writer::default();
+        write_plane(p, g, tf, &mut w);
+        extras.0.push((TAG_PLANE, w.0));
+    }
+}
+
+/// Followers: the host's planes replace ours; keep our copies on course.
+#[allow(clippy::too_many_arguments)]
+fn mirror_planes(
+    mut commands: Commands,
+    time: Res<Time>,
+    shared: Res<Shared>,
+    assets: Res<PlaneAssets>,
+    mut mirror: ResMut<Mirror>,
+    mut planes: Query<(Entity, &mut Plane, &mut Grabbable)>,
+    mut heard: Local<std::collections::HashMap<u16, f32>>,
+    mut was_host: Local<bool>,
+) {
+    let now = time.elapsed_secs();
+    let mut records = Vec::new();
+    mirror.extra.retain(|(tag, bytes)| {
+        if *tag != TAG_PLANE {
+            return true;
+        }
+        records.extend(read_plane(bytes));
+        false
+    });
+    if shared.host {
+        *was_host = true;
+        heard.clear();
+        return;
+    }
+    if *was_host {
+        *was_host = false;
+        for (e, ..) in &planes {
+            commands.entity(e).despawn();
+        }
+        return;
+    }
+    for (id, heading, pos, rot, vel) in records {
+        heard.insert(id, now);
+        match planes.iter_mut().find(|(_, p, _)| p.id == id) {
+            Some((_, mut p, mut g)) => {
+                p.heading = heading;
+                p.target = Some((pos, rot));
+                g.vel = vel;
+            }
+            None => {
+                let e = spawn_plane(&mut commands, &assets, id, pos, heading);
+                commands.entity(e).insert(Transform::from_translation(pos).with_rotation(rot));
+            }
+        }
+    }
+    for (e, p, _) in &planes {
+        if shared.forgotten(heard.get(&p.id), now) {
+            commands.entity(e).despawn();
+            heard.remove(&p.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plane_record_round_trip() {
+        let p = Plane { id: 7, heading: 1.25, goal: Vec2::ZERO, target: None };
+        let mut g = Grabbable::new(MASS, 6.5);
+        g.vel = Vec3::new(30.0, 1.0, -5.0);
+        let tf = Transform::from_xyz(100.0, 168.0, -40.0).looking_to(Vec3::X, Vec3::Y);
+        let mut w = Writer::default();
+        write_plane(&p, &g, &tf, &mut w);
+        let (id, heading, pos, rot, vel) = read_plane(&w.0).unwrap();
+        assert_eq!((id, heading, pos, vel), (7, 1.25, tf.translation, g.vel));
+        assert!(rot.angle_between(tf.rotation) < 1e-3);
+    }
+}
+
+/// Autopilot test "planes": looks at a plane, hooks it and rides along, then flies it
+/// into a tower. Logs what happened and saves screenshots.
+#[allow(clippy::too_many_arguments)]
+pub fn debug_planes(
+    mut commands: Commands,
+    time: Res<Time>,
+    city: Res<City>,
+    mut rig: ResMut<crate::CamRig>,
+    mut grapple: ResMut<crate::Grapple>,
+    mut planes: Query<(Entity, &Plane, &mut Transform, &Grabbable), Without<crate::Player>>,
+    mut player: Single<(&mut crate::Player, &mut Transform), Without<Plane>>,
+    mut stage: Local<(u32, Vec3)>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(dir) = std::env::var("GRAPPLE_AUTOPILOT") else {
+        return;
+    };
+    if std::env::var("GRAPPLE_AUTOPILOT_TEST").as_deref() != Ok("planes") {
+        return;
+    }
+    let shot = |commands: &mut Commands, name: &str| {
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/shot_{name}.png")));
+    };
+    let t = time.elapsed_secs();
+    let (ref mut p, ref mut ptf) = *player;
+    let look = |rig: &mut crate::CamRig, d: Vec3| {
+        rig.yaw = (-d.x).atan2(-d.z);
+        rig.pitch = -(d.y / d.length()).asin() * 0.8;
+    };
+    match stage.0 {
+        0 if t > 5.0 => {
+            let Some((e, _, tf, g)) = planes.iter().next() else {
+                info!("planes test: no planes");
+                stage.0 = 9;
+                return;
+            };
+            // Hang in the air beside its path, 25 m off.
+            let side = g.vel.cross(Vec3::Y).normalize();
+            ptf.translation = tf.translation + g.vel.normalize() * 40.0 + side * 25.0 - Vec3::Y * 6.0;
+            p.vel = Vec3::ZERO;
+            look(&mut rig, tf.translation - ptf.translation);
+            info!("planes test: {} planes; looking at one at {}", planes.iter().count(), tf.translation);
+            shot(&mut commands, "plane");
+            *grapple = crate::Grapple::Flying {
+                pos: ptf.translation,
+                target: tf.translation,
+                body: Some(crate::tow::Hooked::new(crate::tow::Body { entity: e, kind: crate::tow::Kind::Prop, local: Vec3::ZERO, mass: MASS })),
+            };
+            stage.1 = ptf.translation;
+            stage.0 = 1;
+        }
+        1 if t > 7.5 => {
+            let hooked = matches!(*grapple, crate::Grapple::Attached { body: Some(_), .. });
+            info!("planes test: rope on the plane: {hooked}; we've moved {:.0} m at {:.0} m/s", ptf.translation.distance(stage.1), p.vel.length());
+            if let Some((_, _, tf, _)) = planes.iter().next() {
+                look(&mut rig, tf.translation - ptf.translation);
+            }
+            shot(&mut commands, "ride");
+            *grapple = crate::Grapple::Idle;
+            // Put the plane into the nearest tower.
+            if let Some((_, _, mut tf, _)) = planes.iter_mut().next() {
+                let (min, max) = city.boxes_near(Vec3::ZERO).fold((Vec3::ZERO, Vec3::ZERO), |a, &b| if b.1.y > a.1.y { b } else { a });
+                tf.translation = (min + max) * 0.5;
+                info!("planes test: flying it into the tower at {}", tf.translation);
+            }
+            stage.0 = 2;
+        }
+        2 if t > 8.5 => {
+            info!("planes test: planes now {}", planes.iter().count());
+            stage.0 = 3;
+        }
+        3 if t > 16.0 => {
+            info!("planes test: after waiting, planes {}", planes.iter().count());
+            stage.0 = 9;
+        }
+        9 => {
+            exit.write(AppExit::Success);
+            stage.0 = 10;
+        }
+        _ => {}
+    }
+}

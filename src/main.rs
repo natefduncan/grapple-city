@@ -60,6 +60,7 @@ mod minimap;
 mod foliage;
 mod particles;
 mod birds;
+mod planes;
 mod tow;
 mod weapons;
 mod wire;
@@ -165,6 +166,7 @@ fn main() {
             foliage::FoliagePlugin,
             particles::ParticlesPlugin,
             birds::BirdsPlugin,
+            planes::PlanesPlugin,
             graphics::GraphicsPlugin,
             clouds::CloudsPlugin,
             sound::SoundPlugin,
@@ -205,6 +207,7 @@ fn main() {
         .add_systems(Update, tow::apply.after(simulate).before(pedestrians::collide))
         .add_systems(Update, tow::apply_remote.run_if(world::hosting).after(tow::apply).before(pedestrians::collide))
         .add_systems(Update, tow::debug_tow.after(grapple_input).before(tow::track))
+        .add_systems(Update, planes::debug_planes.after(grapple_input).before(tow::track))
         .add_systems(Update, debug_autopilot.before(grapple_input))
         .add_systems(Update, debug_dash.before(simulate).after(grapple_input))
         .add_systems(Update, debug_wall.before(simulate).after(grapple_input))

@@ -110,7 +110,7 @@ struct Fx {
 }
 
 #[derive(Resource)]
-struct FxAssets {
+pub(crate) struct FxAssets {
     rocket: Handle<Mesh>,
     ball: Handle<Mesh>,
     cube: Handle<Mesh>,
@@ -332,7 +332,7 @@ fn fly_rockets(
     }
 }
 
-fn explode(
+pub(crate) fn explode(
     mut commands: Commands,
     mut blasts: ResMut<Blasts>,
     mut stats: ResMut<BlastStats>,
