@@ -68,6 +68,7 @@ cargo test
 | Arrow keys   | Look around                                                   |
 | Left mouse   | Fire the grappling hook; hold to stay attached                |
 | Right mouse  | Reel the rope in                                              |
+| V or mouse back button | Web zip (see below)                                 |
 | W A S D      | Run, steer in the air, pump your swing                        |
 | Shift        | Sprint                                                        |
 | Space        | Jump; wall jump while wall running                            |
@@ -87,13 +88,24 @@ capture is needed.
 | Left stick   | Run, steer in the air, pump your swing (analog)               |
 | Right stick  | Look around                                                   |
 | R2           | Fire the grappling hook; hold to stay attached                |
-| L2           | Reel the rope in                                              |
+| L2           | Web zip (see below)                                           |
+| Circle       | Reel the rope in                                              |
 | Cross (X)    | Jump; wall jump; let go of the rope in the air                |
 | L1 or L3     | Sprint                                                        |
 | R1           | Fire the bazooka                                              |
 | Triangle     | Respawn                                                       |
 | Share        | Toggle fullscreen                                             |
 | Options      | Pause menu                                                    |
+
+### Web zip
+
+Pip's second web ability (L2, or V / the mouse's back thumb button). It shoots a strand
+at the crosshair and pulls Pip along it in a straight line at up to 50 m/s, stops just
+short of where it stuck, then flings Pip up and onward. Use it to get onto a roof, cross
+a street in one go, or get out of a bad swing. Pip is shielded from crash injuries while
+zipping. It needs an arm, takes over from the grappling hook (and the hook takes over
+from it), and recharges for a second. Jump to let go early. `GRAPPLE_AUTOPILOT_TEST=zip`
+zips up to a wall and saves a screenshot.
 
 ### Pause menu
 

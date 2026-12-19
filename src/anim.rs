@@ -182,6 +182,7 @@ fn choose(vel: Vec3, grounded: bool, on_wall: bool, roped: bool) -> (Move, f32) 
 
 fn pick_moves(
     grapple: Res<Grapple>,
+    zip: Res<crate::zip::WebZip>,
     player: Single<&Player>,
     body: Single<Entity, With<PlayerBody>>,
     remotes: Query<&RemotePlayer>,
@@ -190,7 +191,7 @@ fn pick_moves(
     for (parent, mut a) in &mut avatars {
         let (want, speed) = if parent.parent() == *body {
             let p = *player;
-            let roped = !matches!(*grapple, Grapple::Idle);
+            let roped = !matches!(*grapple, Grapple::Idle) || zip.active();
             choose(p.vel - p.ground_vel, p.grounded, p.wall.running_on().is_some(), roped)
         } else if let Some(r) = remotes.iter().find(|r| r.body() == parent.parent()) {
             // We aren't told whether they're on the ground; barely moving up or down will do.

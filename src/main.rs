@@ -7,6 +7,7 @@
 //!   F11          toggle fullscreen
 //!   Left mouse   fire the grappling hook at the crosshair; hold to stay attached, release to let go
 //!   Right mouse  reel the rope in while attached
+//!   V / mouse back button  web zip: get pulled fast to the crosshair (see zip.rs)
 //!   W A S D      run on the ground, steer in the air, pump your swing while attached
 //!   Shift        sprint on the ground
 //!   Space        jump; on a wall, wall jump
@@ -48,6 +49,7 @@ mod traffic;
 mod tricks;
 mod voxels;
 mod wallrun;
+mod zip;
 mod tow;
 mod weapons;
 
@@ -134,6 +136,7 @@ fn main() {
             settings::SettingsPlugin,
             menu::MenuPlugin,
             shadows::ShadowsPlugin,
+            zip::ZipPlugin,
         ))
         .init_resource::<Grapple>()
         .init_resource::<CamRig>()
@@ -962,8 +965,8 @@ fn setup_hud(mut commands: Commands, target: Res<SceneTarget>) {
     commands.spawn((
         Text::new(
             "Click to capture mouse | Esc: menu | Mouse / arrows: look | LMB hold: grapple | \
-             RMB: reel in | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
-             Controller: L stick move | R stick look | R2 grapple | L2 reel | X jump | L1/L3 sprint | \
+             RMB: reel in | V / mouse back: web zip | WASD: move/pump | Shift: sprint | Space: jump | F / MMB: bazooka | R: respawn | F11: fullscreen\n\
+             Controller: L stick move | R stick look | R2 grapple | L2 web zip | Circle reel | X jump | L1/L3 sprint | \
              R1 bazooka | Triangle respawn | Options menu\n\
              Air tricks (in the air, rope off): Q / D-pad up flip | E / D-pad left or right roll | C / D-pad down twister",
         ),
@@ -1511,6 +1514,7 @@ fn update_camera(
 fn update_visuals(
     time: Res<Time>,
     grapple: Res<Grapple>,
+    zip: Res<zip::WebZip>,
     rig: Res<CamRig>,
     player: Single<(&Transform, &Player)>,
     mut body: Single<&mut Transform, (With<PlayerBody>, Without<Player>)>,
@@ -1526,6 +1530,7 @@ fn update_visuals(
 
     // Body orientation: lean along the rope while swinging, face the motion otherwise.
     let up = match *grapple {
+        _ if zip.target.is_some() => (zip.target.unwrap() - ptf.translation).normalize_or(Vec3::Y),
         Grapple::Attached { anchor, .. } => (anchor - ptf.translation).normalize_or(Vec3::Y),
         // Lean away from the wall, feet towards it.
         _ => match p.wall.running_on() {
@@ -1547,7 +1552,7 @@ fn update_visuals(
 
     // Rope and hook, the rope coming out of Pip's (animated) right hand.
     let hook_pos = match *grapple {
-        Grapple::Idle => None,
+        Grapple::Idle => zip.target,
         Grapple::Flying { pos, .. } => Some(pos),
         Grapple::Attached { anchor, .. } => Some(anchor),
     };
@@ -1567,6 +1572,7 @@ fn update_visuals(
 fn update_hud(
     aim: Res<Aim>,
     grapple: Res<Grapple>,
+    zip: Res<zip::WebZip>,
     player: Single<&Player>,
     knocked: Res<pedestrians::KnockCount>,
     mayhem: Res<debris::Mayhem>,
@@ -1583,6 +1589,7 @@ fn update_hud(
         Color::srgba(1.0, 1.0, 1.0, 0.5)
     };
     let state = match *grapple {
+        Grapple::Idle if zip.active() => "zipping",
         Grapple::Idle if player.wall.running_on().is_some() => "wall running",
         Grapple::Idle => "free",
         Grapple::Flying { .. } => "hook out",
